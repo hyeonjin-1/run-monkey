@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🐵 칼퇴몽키 – 웰체크용
 // @namespace    wellcheck-hira-automation
-// @version      11.4
+// @version      11.5
 // @description  클릭은 몽키가, 퇴근은 내가 · 웰체크 교육상담·포괄평가·점검평가 대기열 자동화(심평원 작성완료는 별도 스크립트). SPA 페이지 이동 감지 포함.
 // @match        https://web.well-check.co.kr/*
 // @updateURL    https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck.user.js
@@ -63,7 +63,7 @@
         }).catch(() => {}); // 확인 실패(인터넷·보안 설정)는 조용히 넘어감
       }, cfg.delay || 3000);
     } catch (e) {}
-  })({ id: 'wellcheck', title: '칼퇴몽키', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck.user.js', fallback: '11.4', bottom: 70 });
+  })({ id: 'wellcheck', title: '칼퇴몽키', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck.user.js', fallback: '11.5', bottom: 70 });
 
   // ---- 모드: 심평원까지 / 임시저장까지만 ----
   const MODE_KEY = 'kaltoe-mode';
@@ -375,7 +375,7 @@
       const checkedNow = materialCheckboxes(true).length;
 
       badge(
-        'v11.4 · 선택된 자료 ' + checkedNow + '개 · 교육자료 발송 버튼 ' +
+        'v11.5 · 선택된 자료 ' + checkedNow + '개 · 교육자료 발송 버튼 ' +
         (findByText(['button'], '교육자료 발송') ? '있음' : '없음') + ' · ' + lastEvent
       );
 
@@ -1020,7 +1020,7 @@
       'z-index:2147483000;background:#fff;color:#222;border:1px solid #888;border-radius:8px;' +
       'box-shadow:0 4px 16px rgba(0,0,0,.25);font:12px/1.5 sans-serif;padding:8px;display:none;';
     panel.innerHTML =
-      '<div style="font-weight:700;margin-bottom:0">🐵 칼퇴몽키 · 교육상담 v11.4 <span id="wcq-count"></span>' +
+      '<div style="font-weight:700;margin-bottom:0">🐵 칼퇴몽키 · 교육상담 v11.5 <span id="wcq-count"></span>' +
       '<span id="wcq-min" style="float:right;cursor:pointer;padding:0 6px">−</span></div>' +
       '<div style="color:#777;font-size:11px;margin-bottom:4px">클릭은 몽키가, 퇴근은 내가</div>' +
       '<div id="wcq-body">' + MODE_ROW('wcq') +
@@ -2207,6 +2207,25 @@
         return '임시저장 완료 → 심평원 이동함';
       }
 
+      // 개편된 점검평가: 목록의 [N차 대상] → [점검/평가 작성하기] → 차수·날짜 → [포괄평가 문진 가져오기]/[N-1차 점검평가 가져오기]
+      //                → EMR 결과 일괄 반영 → 필수값 확인 → 비어 있는 생활습관만 기본값 → 약물모니터링·중증사례 → 임시저장
+      const isShownA = (el) => !!el && el.getClientRects().length > 0 && !el.closest('[hidden]');
+      function textClickable(re, root) {
+        const els = Array.from((root || document).querySelectorAll('button, a, [role="button"], span, div'))
+          .filter((e) => isShownA(e) && re.test(norm(e.textContent)) && !e.closest('#wc-pcp-panel, #wc-queue-panel'));
+        // 가장 안쪽 요소만 (부모·자식이 둘 다 맞으면 자식)
+        const inner = els.filter((e) => !els.some((o) => o !== e && e.contains(o)));
+        return inner.map((e) => e.closest('button, a, [role="button"]') || e);
+      }
+      const isDisabledA = (el) => !el || el.disabled || el.getAttribute('aria-disabled') === 'true' ||
+        /cursor-not-allowed|disabled/.test((el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className) || '') ||
+        !!el.closest('[class*="cursor-not-allowed"]');
+      function importButton(roundLabel) {
+        const n = parseInt(roundLabel, 10) || 1;
+        const re = n <= 1 ? /^포괄평가문진가져오기$/ : new RegExp('^' + (n - 1) + '차점검평가가져오기$');
+        return textClickable(re)[0] || null;
+      }
+
       async function runAssessItem(it, dry) {
         pstep('1/8 대상자 목록에서 환자 찾는 중…');
         if (openDialogs()[0]) throw new Error('열려 있는 팝업이 있어요. 닫고 다시 눌러 주세요');
@@ -2214,195 +2233,118 @@
         await clearSearch();
         const row = await findPatientRow(it);
 
-        pstep('2/8 환자 화면으로 이동 중…');
-        const nc = row.nameCell;
-        const patientOpen = () => { dismissCarePlan(); return !!findTab('점검/평가') && headerBirth6() === it.birth6 && (document.body.innerText || '').indexOf(it.name) >= 0; };
-        nc.click();
-        let opened = await waitFor(patientOpen, 7000, 300);
-        if (!opened) {
-          const inner = nc.querySelector('a, button, span');
-          if (inner) { inner.click(); opened = await waitFor(patientOpen, 7000, 300); }
-        }
-        if (!opened) throw new Error('이름을 눌러도 환자 화면으로 이동하지 못함(또는 환자 정보가 다름)' + screenNote());
-        await sleep(600);
+        pstep('2/8 [N차 대상] → 점검/평가 작성하기…');
+        const targetBtn = Array.from(row.tr.querySelectorAll('button, [role="button"]')).find((b) => /^\d+차대상$/.test(norm(b.textContent)));
+        if (!targetBtn) throw new Error('목록에서 "N차 대상" 버튼을 찾지 못함 (점검평가 칸: ' + (Array.from(row.tr.querySelectorAll('button')).map((b) => norm(b.textContent)).filter(Boolean).slice(-3).join(' | ') || '없음') + ')');
+        const targetLabel = norm(targetBtn.textContent).replace('대상', ''); // 예: '2차'
+        try { targetBtn.scrollIntoView({ block: 'center' }); } catch (e) {}
+        targetBtn.click();
+        const writeBtn = await waitFor(() => textClickable(/^점검\/평가작성하기$/)[0], 6000, 250);
+        if (!writeBtn) throw new Error('"' + targetLabel + ' 대상"을 눌렀지만 [점검/평가 작성하기] 버튼이 나오지 않음' + screenNote());
+        writeBtn.click();
+        const opened = await waitFor(() => { dismissCarePlan(); return assessRounds().length > 0 && headerBirth6() === it.birth6; }, 12000, 300);
+        if (!opened) throw new Error('[점검/평가 작성하기]를 눌렀지만 점검평가 화면이 열리지 않음(또는 환자 정보가 다름)' + screenNote());
+        await sleep(1800); // 작성상태가 늦게 채워질 수 있어서 기다림
         await clearCarePlan();
 
-        pstep('4/8 점검/평가 화면 확인 중…');
-        const t2 = findTab('점검/평가');
-        if (!t2) throw new Error('"점검/평가" 탭을 찾지 못함');
-        t2.click();
-        const aok = await waitFor(() => assessRounds().length > 0, 10000, 300);
-        if (!aok) throw new Error('점검/평가 화면에서 차수(1차 등)를 찾지 못함' + screenNote());
-        await sleep(1800); // 작성상태(작성완료 등)가 늦게 채워질 수 있어서 충분히 기다린 뒤 차수를 고름
-        const rounds = assessRounds();
-        // 1차→2차… 순서대로: 아직 비어 있는 첫 차수 (연습 모드는 저장하지 않으므로 같은 환자의 n번째 날짜는 n번째 빈 차수로 확인)
-        // 작성완료가 아닌 첫 차수: 빈 차수 + '임시저장' 상태(일부만 입력된 차수는 이어서 빈칸만 채움)
-        const workable = (r) => !/완료/.test(r.status);
-        const blanks = rounds.filter(workable);
-        const pickRound = () => assessRounds().filter(workable)[dry ? (it.roundSkip || 0) : 0];
-        let round = blanks[dry ? (it.roundSkip || 0) : 0];
-        if (!round) throw new Error('작성할 수 있는 차수가 없음 (' + rounds.map((r) => r.label + ':' + (r.status || '빈칸')).join(', ') + ')');
-        // 화면이 다시 그려져도 되도록 요소는 필요할 때마다 새로 찾음
+        pstep('3/8 ' + targetLabel + ' 선택·실시일자 입력 중…');
+        let round = assessRounds().find((r) => r.label === targetLabel);
+        if (!round) throw new Error(targetLabel + ' 차수를 화면에서 찾지 못함 (' + assessRounds().map((r) => r.label + ':' + (r.status || '빈칸')).join(', ') + ')');
+        if (/완료/.test(round.status)) throw new Error(targetLabel + '가 이미 작성완료 상태예요');
         const locate = () => {
-          const rd = assessRounds().find((r) => r.label === round.label) || round;
+          const rd = assessRounds().find((r) => r.label === targetLabel) || round;
           const scope = rd.wrap || document;
-          const lt = tableByHeaders(scope, ['식습관개선', '신체활동'], round.label) || tableByHeaders(document, ['식습관개선', '신체활동'], round.label);
-          const bt = tableByHeaders(scope, ['복부둘레', '체중', 'BMI'], round.label) || tableByHeaders(document, ['복부둘레', '체중', 'BMI'], round.label);
-          return {
-            rd, scope,
-            dateBtn: rd.hdr.querySelector(DATE_SEL),
-            lcells: lt ? resultCells(lt) : null,
-            bcells: bt ? resultCells(bt) : null,
-          };
+          const lt = tableByHeaders(scope, ['식습관개선', '신체활동'], targetLabel) || tableByHeaders(document, ['식습관개선', '신체활동'], targetLabel);
+          const bt = tableByHeaders(scope, ['복부둘레', '체중', 'BMI'], targetLabel) || tableByHeaders(document, ['복부둘레', '체중', 'BMI'], targetLabel);
+          return { rd, scope, dateBtn: rd.hdr.querySelector(DATE_SEL), lcells: lt ? resultCells(lt) : null, bcells: bt ? resultCells(bt) : null };
         };
-        let L0 = locate();
-        if (!L0.dateBtn) throw new Error(round.label + ' 실시 일자 입력칸을 찾지 못함');
+        const L0 = locate();
+        if (!L0.dateBtn) throw new Error(targetLabel + ' 실시 일자 입력칸을 찾지 못함');
         const miss = [];
-        if (!L0.lcells || L0.lcells.length < 4) miss.push('생활습관 결과 칸');
-        if (!L0.bcells || L0.bcells.length < 2) miss.push('체중 결과 칸');
         if (!emrTrigger()) miss.push('EMR 결과 가져오기');
         if (!saveBtn()) miss.push('임시저장(심평원)');
-        if (!findByText(['button'], '심평원 바로가기')) miss.push('심평원 바로가기');
-        if (medGroups(L0.scope, round.label).length < 4) miss.push('약물모니터링 4항목');
-        if (!medSevere(L0.scope, round.label)) miss.push('중증사례 발생 이력 없음 체크칸');
+        if (medGroups(L0.scope, targetLabel).length < 4) miss.push('약물모니터링 4항목');
+        if (!medSevere(L0.scope, targetLabel)) miss.push('중증사례 발생 이력 없음 체크칸');
         if (miss.length) throw new Error('점검평가 화면에서 못 찾은 항목: ' + miss.join(', '));
 
-        // 환자가 문진(생활습관·체중)을 직접 입력했으면 그 값을 그대로 두고, 비어 있는 항목만 포괄평가 값으로 채움
-        const anyRadio = (c) => !!c && Array.from(c.querySelectorAll('input[type="radio"]')).some((i) => i.checked);
-        const anyCheck = (c) => !!c && Array.from(c.querySelectorAll('input[type="checkbox"]')).some((i) => i.checked);
-        const wiPre = L0.bcells[1] ? textInput(L0.bcells[1]) : null;
-        const pre = {
-          smoke: anyRadio(L0.lcells[0]),
-          alcohol: anyRadio(L0.lcells[1]),
-          diet: anyRadio(L0.lcells[2]),
-          act: anyCheck(L0.lcells[3]) || anyRadio(L0.lcells[4]),
-          weight: !!(wiPre && wiPre.value.trim()),
-        };
-        const preLabel = round.label;
-        const empties = Object.keys(pre).filter((k) => !pre[k]);
-        let plan = null;
-        if (empties.length === 0) {
-          it.planText = '생활습관·체중이 이미 입력되어 있어 포괄평가 값은 가져오지 않음';
-        } else {
-          pstep('3/8 포괄평가 문진값 읽는 중… (비어 있는 항목: ' + empties.join(', ') + ')');
-          const t1 = findTab('포괄평가계획수립');
-          if (!t1) throw new Error('"포괄평가 계획수립" 탭을 찾지 못함');
-          t1.click();
-          let sy = 0;
-          const readable = await waitFor(() => { dismissCarePlan(); sy += 500; scrollPage(sy); return rowByHeader('흡연') && weightRow(); }, 12000, 400);
-          if (!readable) { scrollPage(0); throw new Error('포괄평가 문진 화면(흡연·체중 항목)을 찾지 못함' + rowLabelsNote() + screenNote()); }
-          try { rowByHeader('흡연').scrollIntoView({ block: 'center' }); } catch (e) {}
-          await sleep(900);
-          // 문진 값은 화면이 열린 뒤 조금 늦게 채워질 수 있어서, 흡연·음주 선택이 반영될 때까지 기다림
-          await waitFor(() => {
-            const a = rowByHeader('흡연'), b = rowByHeader('음주');
-            return a && b && checkedLabels(a).length > 0 && checkedLabels(b).length > 0;
-          }, 8000, 400);
-          await sleep(400);
-          const v = readPcpValues();
-          scrollPage(0);
-          plan = buildPlan(v);
-          it.planText = planText(v, plan) + ' · 이미 입력된 항목은 그대로 둠: ' + (Object.keys(pre).filter((k) => pre[k]).join(', ') || '없음');
-          const t2b = findTab('점검/평가');
-          if (!t2b) throw new Error('"점검/평가" 탭으로 돌아가지 못함');
-          t2b.click();
-          if (!(await waitFor(() => assessRounds().length > 0, 10000, 300))) throw new Error('점검/평가 화면으로 돌아오지 못함' + screenNote());
-          await sleep(700);
-          await sleep(1200);
-          round = pickRound() || round; // 탭을 오가면 화면이 다시 그려지므로 작성상태를 보고 차수를 다시 고름
-          L0 = locate();
-          if (!L0.dateBtn || !L0.lcells || !L0.bcells) throw new Error('점검/평가 화면으로 돌아온 뒤 입력칸을 다시 찾지 못함');
-        }
-
-        if (dry) {
-          let dnote = '';
-          if (!L0.dateBtn.disabled) {
-            const dayBtn = await pickDate(L0.dateBtn, it.date, '점검평가 실시일자');
-            dayBtn.style.outline = '3px solid #e53935';
-          } else {
-            dnote = ' (날짜 칸은 차수를 체크해야 열리는 것 같아 연습에서는 확인하지 않음)';
-          }
-          return '연습 완료: ' + round.label + ' 입력 예정, 화면 항목 확인됨' + dnote;
-        }
-
-        pstep('5/8 ' + round.label + ' 선택·실시일자 입력 중…');
-        { // 누르기 직전에 한 번 더: 작성상태를 새로 읽어 '작성완료'가 아닌 첫 차수인지 확인
-          const rr = pickRound();
-          if (!rr) throw new Error('작성할 수 있는 차수가 없음 (' + assessRounds().map((r) => r.label + ':' + (r.status || '빈칸')).join(', ') + ')');
-          if (rr.label !== preLabel) throw new Error('작성할 차수가 중간에 ' + preLabel + '에서 ' + rr.label + '로 바뀌었어요 (작성상태가 늦게 표시된 것 같아요). 다시 실행해 주세요');
-          round = rr;
-        }
-        const rcb = round.hdr.querySelector('input[type="checkbox"]');
-        if (rcb && rcb.disabled && !rcb.checked) throw new Error(round.label + ' 선택칸이 비활성 상태예요 (앞 차수가 작성되어야 하거나 작성할 수 없는 차수)');
-        if (rcb && !rcb.checked) { rcb.click(); await sleep(500); }
+        const rcb = round.hdr.querySelector('input[type="checkbox"], button[role="checkbox"]');
+        const rcbOn = () => { const c = locate().rd.hdr.querySelector('input[type="checkbox"], button[role="checkbox"]'); return !!c && (c.checked || c.getAttribute('aria-checked') === 'true'); };
+        if (rcb && rcb.disabled && !rcbOn()) throw new Error(targetLabel + ' 선택칸이 비활성 상태예요 (앞 차수가 작성되어야 하거나 작성할 수 없는 차수)');
+        if (rcb && !rcbOn()) { rcb.click(); await sleep(500); }
         await waitFor(() => { const d = locate().dateBtn; return d && !d.disabled; }, 4000, 200);
         const curDate = locate().dateBtn;
-        if (curDate && dateIs(curDate, it.date)) {
-          // 이미 요청한 날짜와 같음
-        } else {
-          // 비어 있거나 다른 날짜(임시저장 때 입력된 날짜 등)면 요청한 날짜로 바꿈
+        if (!(curDate && dateIs(curDate, it.date))) {
           const had = curDate && !curDate.textContent.includes('--') ? curDate.textContent.trim() : '';
           const dayBtn = await pickDate(locate().dateBtn, it.date, '점검평가 실시일자');
           dayBtn.click();
-          if (!(await waitFor(() => dateIs(locate().dateBtn, it.date), 4000))) throw new Error('점검평가 실시일자가 입력되지 않음');
-          if (had) it.note = (it.note ? it.note + ' · ' : '') + round.label + ' 실시일자를 ' + had + ' → ' + it.date + '로 변경';
+          let ok = await waitFor(() => dateIs(locate().dateBtn, it.date), 2500);
+          if (!ok && dayBtn.isConnected) { realClick(dayBtn); ok = await waitFor(() => dateIs(locate().dateBtn, it.date), 2500); }
+          if (!ok) throw new Error('점검평가 실시일자가 입력되지 않음');
+          if (had) it.note = (it.note ? it.note + ' · ' : '') + targetLabel + ' 실시일자를 ' + had + ' → ' + it.date + '로 변경';
         }
 
-        pstep('6/8 EMR 검사 결과 일괄 반영 중…');
+        const n = parseInt(targetLabel, 10) || 1;
+        const impName = n <= 1 ? '포괄평가 문진 가져오기' : (n - 1) + '차 점검평가 가져오기';
+        pstep('4/8 [' + impName + '] 누르는 중…');
+        const ib = await waitFor(() => { const b = importButton(targetLabel); return b && !isDisabledA(b) ? b : null; }, 5000, 250);
+        if (!ib) throw new Error('[' + impName + '] 버튼을 찾지 못했거나 눌리지 않는 상태예요' + (importButton(targetLabel) ? ' (버튼은 있지만 비활성)' : ''));
+        try { ib.scrollIntoView({ block: 'center' }); } catch (e) {}
+        ib.click();
+        const ri = await watchPopups(4000, ['가져', '불러', '덮어', '반영']);
+        if (ri.kind === 'fail') throw new Error(withLabel(impName + ' 실패', ri.text));
+        if (ri.kind === 'unknown' && ri.text) it.note = (it.note ? it.note + ' · ' : '') + impName + ': ' + ri.text;
+        await sleep(800);
+
+        pstep('5/8 EMR 검사 결과 일괄 반영 중…');
         const trig = emrTrigger();
         if (!(await selectOption(trig, '검사결과일괄반영'))) throw new Error('"검사 결과 일괄 반영" 항목을 선택하지 못함' + screenNote());
         const r1 = await watchPopups(7000, ['반영']);
         if (r1.kind === 'fail') throw new Error(withLabel('EMR 결과 반영 실패', r1.text));
-        if (r1.kind === 'unknown') it.note = 'EMR 반영 뒤 팝업: ' + r1.text;
-        await sleep(800); // 일괄 반영 값이 화면에 그려질 때까지
+        if (r1.kind === 'unknown') it.note = (it.note ? it.note + ' · ' : '') + 'EMR 반영 뒤 팝업: ' + r1.text;
+        await sleep(800);
         failIfRequiredMissing();
         const clrNoteA = await clearOptionalLabs();
         if (clrNoteA) it.note = (it.note ? it.note + ' · ' : '') + clrNoteA;
 
-        pstep('7/8 생활습관·체중 입력 중…');
+        pstep('6/8 생활습관 빈칸 확인 중…');
+        // 가져오기로 채워진 값은 그대로 두고, 그래도 비어 있는 항목만 기본값(금연·금주·달성·2천보 미만+운동 주 1회)
         const L = locate();
-        if (!L.lcells || L.lcells.length < 4 || !L.bcells || L.bcells.length < 2) throw new Error('점검평가 생활습관·체중 결과 칸을 다시 찾지 못함');
-        const lcells = L.lcells;
-        const bcells = L.bcells;
-        try { lcells[0].scrollIntoView({ block: 'center' }); } catch (e) {}
-        await sleep(300);
-        if (!pre.smoke && plan && plan.smoke) await chooseRadio(lcells[0], norm(plan.smoke));
-        if (!pre.alcohol && plan && plan.alcohol) await chooseRadio(lcells[1], norm(plan.alcohol));
-        if (!pre.diet) await chooseRadio(lcells[2], '달성');
-        if (!pre.act && plan && (plan.walk || plan.ex)) {
-          const cbs = Array.from(lcells[3].querySelectorAll('input[type="checkbox"]'));
-          if (plan.walk) {
+        const filled = [];
+        if (L.lcells && L.lcells.length >= 4) {
+          const anyRadio = (c) => !!c && Array.from(c.querySelectorAll('input[type="radio"]')).some((i) => i.checked);
+          const anyCheck = (c) => !!c && Array.from(c.querySelectorAll('input[type="checkbox"]')).some((i) => i.checked);
+          const lc = L.lcells;
+          try { lc[0].scrollIntoView({ block: 'center' }); } catch (e) {}
+          if (!anyRadio(lc[0])) { await chooseRadio(lc[0], '금연'); filled.push('흡연=금연'); }
+          if (!anyRadio(lc[1])) { await chooseRadio(lc[1], '금주'); filled.push('음주=금주'); }
+          if (!anyRadio(lc[2])) { await chooseRadio(lc[2], '달성'); filled.push('식습관=달성'); }
+          if (!(anyCheck(lc[3]) || anyRadio(lc[4]))) {
+            const cbs = Array.from(lc[3].querySelectorAll('input[type="checkbox"]'));
             const wcb = cbs.find((i) => norm(cLabel(i)).indexOf('걷기') >= 0);
-            if (!wcb || !(await setChecked(wcb, true))) throw new Error('점검평가 걷기(일평균) 체크가 반영되지 않음');
-            await chooseRadio(lcells[4] || lcells[3], norm(plan.walk)); // 걷기 구간 선택칸은 신체활동 칸 오른쪽(colspan 2) 칸에 있음
-          }
-          if (plan.ex) {
+            if (wcb && (await setChecked(wcb, true))) { await chooseRadio(lc[4] || lc[3], '2천보미만'); filled.push('걷기=2천보 미만'); }
             const ecb = cbs.find((i) => norm(cLabel(i)).indexOf('운동주') >= 0);
-            const eti = textInput(lcells[3]);
-            if (!ecb || !eti || !(await setChecked(ecb, true))) throw new Error('점검평가 운동 주 N회 입력칸을 찾지 못함');
-            setText(eti, plan.ex);
-            await sleep(200);
-            if (parseFloat(eti.value) !== parseFloat(plan.ex)) throw new Error('점검평가 운동 주 횟수가 입력되지 않음');
+            const eti = textInput(lc[3]);
+            if (ecb && eti && (await setChecked(ecb, true))) { setText(eti, '1'); filled.push('운동=주 1회'); }
           }
+        } else {
+          it.note = (it.note ? it.note + ' · ' : '') + '생활습관 칸을 찾지 못해 빈칸 확인은 건너뜀';
         }
-        if (!pre.weight && plan) {
-          const wi = textInput(bcells[1]);
-          if (!wi) throw new Error('점검평가 체중 결과 입력칸을 찾지 못함');
-          setText(wi, plan.weight);
-          await sleep(200);
-          if (parseFloat(wi.value) !== parseFloat(plan.weight)) throw new Error('점검평가 체중이 입력되지 않음 (입력칸 값: ' + (wi.value || '빈칸') + ')');
+        if (L.bcells && L.bcells[1]) {
+          const wi = textInput(L.bcells[1]);
+          if (wi && !wi.value.trim()) it.note = (it.note ? it.note + ' · ' : '') + '체중이 비어 있음(가져오기 값 없음)';
         }
+        it.planText = impName + '로 생활습관·체중을 가져옴' + (filled.length ? ' · 비어 있어 기본값: ' + filled.join(', ') : '');
 
-        // 약물모니터링·중증사례는 고정값: 이미 선택돼 있어도 항상 예/양호/없음/아니오, '발생 이력 없음' 체크
-        // (복용여부가 '아니오'면 뒤 항목이 잠겨 있으므로 앞에서부터 차례로 선택하고, 선택할 때마다 칸을 새로 찾음)
+        pstep('7/8 약물모니터링·중증사례 입력 중…');
+        // 고정값: 이미 선택돼 있어도 항상 예/양호/없음/아니오, '발생 이력 없음' 체크
         const medVals = ['예', '양호', '없음', '아니오'];
         for (let gi = 0; gi < 4; gi++) {
           await sleep(300);
-          const gs = medGroups(locate().scope, round.label);
+          const gs = medGroups(locate().scope, targetLabel);
           if (gs.length < 4) throw new Error('약물모니터링 4항목 선택칸을 찾지 못함');
           await chooseRadio(gs[gi], medVals[gi]);
         }
-        const sc = medSevere(locate().scope, round.label);
+        const sc = medSevere(locate().scope, targetLabel);
         if (!sc) throw new Error('중증사례 "발생 이력 없음" 체크칸을 찾지 못함');
         if (!(await setChecked(sc, true))) throw new Error('중증사례 "발생 이력 없음" 체크가 반영되지 않음');
 
@@ -2417,7 +2359,7 @@
         'z-index:2147483000;background:#fff;color:#222;border:1px solid #888;border-radius:8px;' +
         'box-shadow:0 4px 16px rgba(0,0,0,.25);font:12px/1.5 sans-serif;padding:8px;display:none;';
       pp.innerHTML =
-        '<div style="font-weight:700;margin-bottom:0"><span id="wcp-title">🐵 칼퇴몽키 · 포괄평가 v11.4</span> <span id="wcp-count"></span>' +
+        '<div style="font-weight:700;margin-bottom:0"><span id="wcp-title">🐵 칼퇴몽키 · 포괄평가 v11.5</span> <span id="wcp-count"></span>' +
         '<span id="wcp-min" style="float:right;cursor:pointer;padding:0 6px">−</span></div>' +
         '<div style="color:#777;font-size:11px;margin-bottom:4px">클릭은 몽키가, 퇴근은 내가</div>' +
         '<div id="wcp-body">' + MODE_ROW('wcp') +
@@ -2578,7 +2520,7 @@
         pItems = store[task].items;
         pq('#wcp-text').value = store[task].text;
         const isA = t === 'assess';
-        pq('#wcp-title').textContent = '🐵 칼퇴몽키 · ' + (isA ? '점검평가' : '포괄평가') + ' v11.4';
+        pq('#wcp-title').textContent = '🐵 칼퇴몽키 · ' + (isA ? '점검평가' : '포괄평가') + ' v11.5';
         pq('#wcp-text').placeholder = isA
           ? '이름,생년월일,점검평가일자(AX003 처방일) (쉼표·탭·공백 가능)\n홍길동,960824,2026-09-28'
           : '이름,생년월일,계획수립일자 (쉼표·탭·공백 가능)\n홍길동,960824,2026-09-28';
