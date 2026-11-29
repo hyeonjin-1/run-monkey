@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         건생포인트 자동 차감 (요양기관 정보마당)
 // @namespace    wellcheck-tools
-// @version      1.5
+// @version      1.7
 // @description  차감 대기 파일(CSV·엑셀)을 넣으면 포인트차감신청을 자동으로 진행하고, 잔여 포인트를 기준 일시와 함께 기록합니다.
 // @match        https://medicare.nhis.or.kr/*
 // @match        https://*.nhis.or.kr/*
@@ -11,6 +11,8 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        unsafeWindow
+// @grant        GM_xmlhttpRequest
+// @connect      raw.githubusercontent.com
 // @run-at       document-idle
 // @require      https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js
 // ==/UserScript==
@@ -35,6 +37,49 @@
   const W = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
   const PHASE_TIMEOUT = 25000;   // 단계별 최대 대기 (ms)
   const MAX_FAIL_STREAK = 3;     // 연속 실패 시 자동 중지
+
+  // ---- 새 버전 알림: GitHub에 올라간 버전이 더 높으면 화면 왼쪽 아래에 알림 카드를 띄움 ----
+  // 버전 숫자만 읽어 오고, 화면의 정보는 어디로도 보내지 않음
+  (function kaltoeUpdateNotice(cfg) {
+    try {
+      if (window.top !== window.self) return; // 맨 바깥 화면에서만
+      const cur = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || cfg.fallback;
+      const newer = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d > 0; } return false; };
+      const key = 'kaltoe-upd-' + cfg.id;
+      const getText = (url) => new Promise((res, rej) => {
+        if (typeof GM_xmlhttpRequest === 'function') {
+          GM_xmlhttpRequest({ method: 'GET', url, headers: { 'Cache-Control': 'no-cache' }, timeout: 8000, onload: (r) => (r.status === 200 ? res(r.responseText) : rej(r.status)), onerror: rej, ontimeout: rej });
+        } else fetch(url, { cache: 'no-store' }).then((r) => (r.ok ? r.text() : Promise.reject(r.status))).then(res, rej);
+      });
+      setTimeout(() => {
+        getText(cfg.url + '?t=' + Date.now()).then((txt) => {
+          const m = /@version\s+([\d.]+)/.exec(txt || '');
+          if (!m || !newer(m[1], cur)) return;
+          const latest = m[1];
+          try { const sn = JSON.parse(localStorage.getItem(key) || 'null'); if (sn && sn.v === latest && Date.now() < sn.until) return; } catch (e) {}
+          if (document.getElementById('kaltoe-upd-card-' + cfg.id)) return;
+          const c = document.createElement('div');
+          c.id = 'kaltoe-upd-card-' + cfg.id;
+          c.style.cssText = 'position:fixed;left:8px;bottom:' + (cfg.bottom || 70) + 'px;z-index:2147483646;width:280px;background:#fff;color:#222;border:2px solid #ef6c00;border-radius:12px;padding:12px 14px;box-shadow:0 4px 16px rgba(0,0,0,.2);font:13px/1.5 "Malgun Gothic",sans-serif';
+          c.innerHTML = '<div style="font-weight:700;font-size:14px;margin-bottom:4px">🐵 ' + cfg.title + ' 새 버전이 나왔어요</div>' +
+            '<div style="color:#666;margin-bottom:10px">지금 v' + cur + ' → 새 버전 v' + latest + '</div>' +
+            '<div style="display:flex;gap:6px"><button type="button" data-a="go" style="flex:1;background:#ef6c00;color:#fff;border:0;border-radius:6px;padding:6px;cursor:pointer;font-weight:700">지금 업데이트</button>' +
+            '<button type="button" data-a="later" style="background:#fff;border:1px solid #bbb;border-radius:6px;padding:6px 10px;cursor:pointer">나중에</button></div>';
+          c.addEventListener('click', (e) => {
+            const a = e.target && e.target.getAttribute('data-a');
+            if (a === 'go') {
+              window.open(cfg.url, '_blank'); // Tampermonkey 덮어쓰기(Overwrite) 화면이 열림
+              c.querySelector('div:nth-child(2)').textContent = '새 탭에서 Overwrite(덮어쓰기)를 누른 뒤 이 화면을 새로고침해 주세요.';
+            } else if (a === 'later') {
+              try { localStorage.setItem(key, JSON.stringify({ v: latest, until: Date.now() + 24 * 3600 * 1000 })); } catch (e2) {}
+              c.remove();
+            }
+          });
+          (document.body || document.documentElement).appendChild(c);
+        }).catch(() => {}); // 확인 실패(인터넷·보안 설정)는 조용히 넘어감
+      }, cfg.delay || 3000);
+    } catch (e) {}
+  })({ id: 'point', title: '건생포인트 자동 차감', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/point.user.js', fallback: '1.7', bottom: 20 });
 
   // ---------------- 상태 저장 (페이지가 새로고침돼도 이어서 진행) ----------------
   function load() { try { return JSON.parse(GM_getValue(KEY, 'null')); } catch (e) { return null; } }
@@ -205,15 +250,22 @@
     const panel = doc.getElementById('wc-point-panel');
     const popup = findPopup(doc);
     const boxes = Array.from(doc.querySelectorAll('[class*="w2window"],[class*="w2popup"],[class*="alert"],[class*="Alert"],[class*="msgbox"],[class*="message"],[role="dialog"],[role="alertdialog"]'))
-      .filter(b => isVisible(b) && !(panel && panel.contains(b)) && !(popup && (b.contains(popup) || popup.contains(b))));
+      .filter(b => isVisible(b) && !(panel && panel.contains(b)) && !(popup && (b === popup || b.contains(popup))) &&
+        !(popup && popup.contains(b) && findLabel(b, '차감 신청 포인트')));   // 차감 창 안에 뜬 확인창(예/아니오)은 처리
     for (const b of boxes) {
       if (boxes.some(o => o !== b && b.contains(o) && isVisible(o))) continue;   // 가장 안쪽 상자만
-      const ok = findButton(doc, '확인', { within: b }) || findButton(doc, '예', { within: b });
+      // 예/아니오 창이면 [예]를 먼저 (창 제목 '확인'을 버튼으로 잘못 누르지 않게)
+      const ok = findButton(doc, '예', { within: b }) || b.querySelector('#btn_Yes') || findButton(doc, '확인', { within: b });
       if (!ok) continue;
       const text = (b.innerText || '').replace(/확인|취소|닫기|예|아니오/g, '').replace(/\s+/g, ' ').trim();
       if (!text || text.length > 300) continue;
-      const s2 = load(); s2.lastAlert = text; s2.lastAlertAt = Date.now(); save(s2);
-      click(ok);
+      const isQuestion = !!findButton(doc, '아니오', { within: b }) || !!findButton(doc, '취소', { within: b });
+      const s2 = load();
+      // 예/아니오 확인창(질문)은 결과가 아니므로 lastConfirm에만 남기고, 결과 알림만 lastAlert로 기록
+      if (isQuestion) { s2.lastConfirm = text; s2.lastConfirmAt = Date.now(); }
+      else { s2.lastAlert = text; s2.lastAlertAt = Date.now(); }
+      save(s2);
+      click(ok.closest ? (ok.closest('a,button') || ok) : ok);
       return;
     }
   }
@@ -662,12 +714,19 @@
       if (!dateIn) { s = load(); record(s, '실패', '진료일 입력칸을 찾지 못함'); closePopup(doc, popup); nextItem(s); save(s); return; }
       // 달력에서 선택 → 안 되면 직접 입력
       const want8 = it.date.replace(/\D/g, '');
-      let how = await pickDateByCalendar(doc, dateIn, it.date);
+      let how = '직접입력';
+      try {   // 진료일 칸(id: cal_mcrDt)은 WebSquare 달력 칸 → 내부 값을 YYYYMMDD로 바로 넣는 게 가장 정확함
+        const win = doc.defaultView;
+        const comp = (win.$p && win.$p.getComponentById && win.$p.getComponentById('cal_mcrDt')) || wsComp(dateIn);
+        if (comp && comp.setValue) comp.setValue(want8);
+      } catch (e) {}
+      await sleep(300);
+      if (dateIn.value.replace(/\D/g, '') !== want8) { setVal(dateIn, formatLike(dateIn.value, it.date), want8); await sleep(300); }
       if (dateIn.value.replace(/\D/g, '') !== want8) {
-        setVal(dateIn, formatLike(dateIn.value, it.date), want8);
-        how = '직접입력(' + how + ')';
+        how = await pickDateByCalendar(doc, dateIn, it.date);
+        if (how === 'OK') how = '달력 선택';
       }
-      s = load(); logLine(s, `${it.name}: 진료일 ${dateIn.value} (${how === 'OK' ? '달력 선택' : how})`); save(s);
+      s = load(); logLine(s, `${it.name}: 진료일 ${dateIn.value} (${how})`); save(s);
 
       // 잔액 확인
       const before = toNum(valueAfterLabel(doc, '건강생활실천지원금제 잔액', popup));
@@ -677,17 +736,21 @@
       }
 
       // 차감 신청 포인트
-      const amtIn = inputAfter(findLabel(popup, '차감 신청 포인트'), popup);
+      const amtIn = doc.getElementById('inp_deduAplyPnt') || inputAfter(findLabel(popup, '차감 신청 포인트'), popup);
       if (!amtIn) { s = load(); record(s, '실패', '차감 신청 포인트 칸을 찾지 못함'); closePopup(doc, popup); nextItem(s); save(s); return; }
-      setVal(amtIn, String(it.amount));
-      await sleep(400);
+      typeText(amtIn, String(it.amount));
+      try { amtIn.blur(); } catch (e) {}
+      await sleep(500);   // '차감 후 잔액'이 다시 계산될 때까지
 
       // 동의 체크
-      const cbs = Array.from(popup.querySelectorAll('input[type=checkbox]')).filter(isVisible);
+      const cbById = doc.getElementById('chk_notice_input_0');
+      const cbs = (cbById ? [cbById] : []).concat(Array.from(popup.querySelectorAll('input[type=checkbox]')).filter(isVisible));
       const cb = cbs.find(c => /동의/.test((c.parentElement && c.parentElement.textContent) || '') || /동의/.test((c.labels && c.labels[0] && c.labels[0].textContent) || '')) || cbs[cbs.length - 1];
       if (!cb) { s = load(); record(s, '실패', '동의 체크박스를 찾지 못함'); closePopup(doc, popup); nextItem(s); save(s); return; }
       if (!cb.checked) click(cb);
       await sleep(200);
+      if (!cb.checked) { const lb = doc.querySelector('label[for="' + cb.id + '"]'); if (lb) click(lb); await sleep(200); }
+      if (!cb.checked) { s = load(); record(s, '실패', '동의 체크가 되지 않음'); closePopup(doc, popup); nextItem(s); save(s); return; }
 
       // 입력값 재확인 (진료일, 금액)
       if (toNum(amtIn.value) !== it.amount) { s = load(); record(s, '실패', `금액 입력 확인 실패(${amtIn.value})`); closePopup(doc, popup); nextItem(s); save(s); return; }
@@ -698,9 +761,25 @@
 
       const btn = findButton(doc, '차감신청', { within: popup });
       s = load();
+      if (!btn) { s = load(); record(s, '실패', '차감 창의 [차감신청] 버튼을 찾지 못함'); closePopup(doc, popup); nextItem(s); save(s); return; }
       s.expectRemain = after; s.phase = 'submitted'; s.phaseAt = Date.now(); s.submittedAt = Date.now(); s.lastAlert = null;
       save(s);
       click(btn);
+      // [차감신청]을 누르면 '확인' 창(예/아니오)이 뜸 → [예](id: btn_Yes) 누르기
+      for (let k = 0; k < 20; k++) {
+        await sleep(250);
+        const yes = Array.from(doc.querySelectorAll('#btn_Yes')).find(isVisible) || (() => {
+          const b = Array.from(doc.querySelectorAll('a,button,span')).find(e => isVisible(e) && norm(e.textContent) === '예' && !popup.contains(e) === false);
+          return b || null;
+        })();
+        if (yes) {
+          const box = yes.closest('[class*="w2window"],[class*="w2popup"],[role="dialog"]') || yes.parentElement;
+          const q = box ? (box.innerText || '').replace(/예|아니오|확인/g, '').replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+          s = load(); if (q) logLine(s, `${it.name}: 확인창 "${q}" → 예`); save(s);
+          click(yes.closest('a,button') || yes);
+          break;
+        }
+      }
     } finally { popupBusy = false; }
   }
 
