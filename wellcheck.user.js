@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🐵 칼퇴몽키 – 웰체크용
 // @namespace    wellcheck-hira-automation
-// @version      11.5
+// @version      12.0
 // @description  클릭은 몽키가, 퇴근은 내가 · 웰체크 교육상담·포괄평가·점검평가 대기열 자동화(심평원 작성완료는 별도 스크립트). SPA 페이지 이동 감지 포함.
 // @match        https://web.well-check.co.kr/*
 // @updateURL    https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck.user.js
@@ -63,7 +63,7 @@
         }).catch(() => {}); // 확인 실패(인터넷·보안 설정)는 조용히 넘어감
       }, cfg.delay || 3000);
     } catch (e) {}
-  })({ id: 'wellcheck', title: '칼퇴몽키', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck.user.js', fallback: '11.5', bottom: 70 });
+  })({ id: 'wellcheck', title: '칼퇴몽키', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck.user.js', fallback: '12.0', bottom: 70 });
 
   // ---- 모드: 심평원까지 / 임시저장까지만 ----
   const MODE_KEY = 'kaltoe-mode';
@@ -375,7 +375,7 @@
       const checkedNow = materialCheckboxes(true).length;
 
       badge(
-        'v11.5 · 선택된 자료 ' + checkedNow + '개 · 교육자료 발송 버튼 ' +
+        'v12.0 · 선택된 자료 ' + checkedNow + '개 · 교육자료 발송 버튼 ' +
         (findByText(['button'], '교육자료 발송') ? '있음' : '없음') + ' · ' + lastEvent
       );
 
@@ -1020,7 +1020,7 @@
       'z-index:2147483000;background:#fff;color:#222;border:1px solid #888;border-radius:8px;' +
       'box-shadow:0 4px 16px rgba(0,0,0,.25);font:12px/1.5 sans-serif;padding:8px;display:none;';
     panel.innerHTML =
-      '<div style="font-weight:700;margin-bottom:0">🐵 칼퇴몽키 · 교육상담 v11.5 <span id="wcq-count"></span>' +
+      '<div style="font-weight:700;margin-bottom:0">🐵 칼퇴몽키 · 교육상담 v12.0 <span id="wcq-count"></span>' +
       '<span id="wcq-min" style="float:right;cursor:pointer;padding:0 6px">−</span></div>' +
       '<div style="color:#777;font-size:11px;margin-bottom:4px">클릭은 몽키가, 퇴근은 내가</div>' +
       '<div id="wcq-body">' + MODE_ROW('wcq') +
@@ -1691,6 +1691,9 @@
             const label = norm(labelCell.textContent);
             if (!label || label.length > 40) continue;
             const before = cells.slice(0, fi).map((c) => c.textContent).join(' '); // 이름 칸 앞쪽(묶음 칸 포함) 글자
+            // 검사 줄만: 그 줄에 검사 실시일자 칸이 있어야 함. 같은 표에 들어 있는 약물모니터링·중증사례·생활습관 줄은 제외
+            if (!tr.querySelector(DATE_SEL)) continue;
+            if (/약물|중증사례|생활습관|합병증|신체활동|식습관|흡연|음주/.test(norm(before))) continue;
             out.push({ tr, label, required: before.indexOf('*') >= 0, keep: KEEP_RE.test(before) });
           }
         }
@@ -2217,9 +2220,8 @@
         const inner = els.filter((e) => !els.some((o) => o !== e && e.contains(o)));
         return inner.map((e) => e.closest('button, a, [role="button"]') || e);
       }
-      const isDisabledA = (el) => !el || el.disabled || el.getAttribute('aria-disabled') === 'true' ||
-        /cursor-not-allowed|disabled/.test((el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className) || '') ||
-        !!el.closest('[class*="cursor-not-allowed"]');
+      // 비활성 판단은 버튼 자체의 disabled로만 (감싼 칸의 'cursor-not-allowed' 글자는 화면에 따라 남아 있을 수 있음)
+      const isDisabledA = (el) => !el || el.disabled === true || el.getAttribute('aria-disabled') === 'true';
       function importButton(roundLabel) {
         const n = parseInt(roundLabel, 10) || 1;
         const re = n <= 1 ? /^포괄평가문진가져오기$/ : new RegExp('^' + (n - 1) + '차점검평가가져오기$');
@@ -2290,7 +2292,14 @@
         if (!ib) throw new Error('[' + impName + '] 버튼을 찾지 못했거나 눌리지 않는 상태예요' + (importButton(targetLabel) ? ' (버튼은 있지만 비활성)' : ''));
         try { ib.scrollIntoView({ block: 'center' }); } catch (e) {}
         ib.click();
-        const ri = await watchPopups(4000, ['가져', '불러', '덮어', '반영']);
+        await sleep(600);
+        if (!openDialogs()[0]) { // 확인 창도 안 뜨고 반응이 없으면 마우스 신호로 한 번 더
+          const lc0 = locate().lcells;
+          const anyR = lc0 && lc0[0] && Array.from(lc0[0].querySelectorAll('input[type="radio"]')).some((i) => i.checked);
+          if (!anyR) { const ib2 = importButton(targetLabel); if (ib2) realClick(ib2); }
+        }
+        // 가져오기를 누른 직후 뜨는 확인 창은 문구와 상관없이 [확인] (예: '기존 값이 바뀝니다. 진행할까요?')
+        const ri = await watchPopups(4000, ['']);
         if (ri.kind === 'fail') throw new Error(withLabel(impName + ' 실패', ri.text));
         if (ri.kind === 'unknown' && ri.text) it.note = (it.note ? it.note + ' · ' : '') + impName + ': ' + ri.text;
         await sleep(800);
@@ -2347,6 +2356,11 @@
         const sc = medSevere(locate().scope, targetLabel);
         if (!sc) throw new Error('중증사례 "발생 이력 없음" 체크칸을 찾지 못함');
         if (!(await setChecked(sc, true))) throw new Error('중증사례 "발생 이력 없음" 체크가 반영되지 않음');
+        // 가져오기 값이 늦게 채워지면서 체크가 풀리는 경우가 있어서, 1.5초 뒤 한 번 더 확인 (예전과 같은 방식으로 다시 클릭)
+        await sleep(1500);
+        const sc2 = medSevere(locate().scope, targetLabel) || sc;
+        if (!sc2.checked) { await setChecked(sc2, true); await sleep(500); }
+        if (!(medSevere(locate().scope, targetLabel) || sc2).checked) throw new Error('중증사례 "발생 이력 없음" 체크가 다시 풀림 (가져오기 뒤 화면이 다시 그려지는 것 같아요)');
 
         return saveAndOpenHira(it, '8/8');
       }
@@ -2359,7 +2373,7 @@
         'z-index:2147483000;background:#fff;color:#222;border:1px solid #888;border-radius:8px;' +
         'box-shadow:0 4px 16px rgba(0,0,0,.25);font:12px/1.5 sans-serif;padding:8px;display:none;';
       pp.innerHTML =
-        '<div style="font-weight:700;margin-bottom:0"><span id="wcp-title">🐵 칼퇴몽키 · 포괄평가 v11.5</span> <span id="wcp-count"></span>' +
+        '<div style="font-weight:700;margin-bottom:0"><span id="wcp-title">🐵 칼퇴몽키 · 포괄평가 v12.0</span> <span id="wcp-count"></span>' +
         '<span id="wcp-min" style="float:right;cursor:pointer;padding:0 6px">−</span></div>' +
         '<div style="color:#777;font-size:11px;margin-bottom:4px">클릭은 몽키가, 퇴근은 내가</div>' +
         '<div id="wcp-body">' + MODE_ROW('wcp') +
@@ -2520,7 +2534,7 @@
         pItems = store[task].items;
         pq('#wcp-text').value = store[task].text;
         const isA = t === 'assess';
-        pq('#wcp-title').textContent = '🐵 칼퇴몽키 · ' + (isA ? '점검평가' : '포괄평가') + ' v11.5';
+        pq('#wcp-title').textContent = '🐵 칼퇴몽키 · ' + (isA ? '점검평가' : '포괄평가') + ' v12.0';
         pq('#wcp-text').placeholder = isA
           ? '이름,생년월일,점검평가일자(AX003 처방일) (쉼표·탭·공백 가능)\n홍길동,960824,2026-09-28'
           : '이름,생년월일,계획수립일자 (쉼표·탭·공백 가능)\n홍길동,960824,2026-09-28';
