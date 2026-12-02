@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🐵 칼퇴몽키 – 웰체크용
 // @namespace    wellcheck-hira-automation
-// @version      12.0
+// @version      12.8
 // @description  클릭은 몽키가, 퇴근은 내가 · 웰체크 교육상담·포괄평가·점검평가 대기열 자동화(심평원 작성완료는 별도 스크립트). SPA 페이지 이동 감지 포함.
 // @match        https://web.well-check.co.kr/*
 // @updateURL    https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck.user.js
@@ -63,7 +63,7 @@
         }).catch(() => {}); // 확인 실패(인터넷·보안 설정)는 조용히 넘어감
       }, cfg.delay || 3000);
     } catch (e) {}
-  })({ id: 'wellcheck', title: '칼퇴몽키', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck.user.js', fallback: '12.0', bottom: 70 });
+  })({ id: 'wellcheck', title: '칼퇴몽키', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck.user.js', fallback: '12.8', bottom: 70 });
 
   // ---- 모드: 심평원까지 / 임시저장까지만 ----
   const MODE_KEY = 'kaltoe-mode';
@@ -375,7 +375,7 @@
       const checkedNow = materialCheckboxes(true).length;
 
       badge(
-        'v12.0 · 선택된 자료 ' + checkedNow + '개 · 교육자료 발송 버튼 ' +
+        'v12.8 · 선택된 자료 ' + checkedNow + '개 · 교육자료 발송 버튼 ' +
         (findByText(['button'], '교육자료 발송') ? '있음' : '없음') + ' · ' + lastEvent
       );
 
@@ -1020,7 +1020,7 @@
       'z-index:2147483000;background:#fff;color:#222;border:1px solid #888;border-radius:8px;' +
       'box-shadow:0 4px 16px rgba(0,0,0,.25);font:12px/1.5 sans-serif;padding:8px;display:none;';
     panel.innerHTML =
-      '<div style="font-weight:700;margin-bottom:0">🐵 칼퇴몽키 · 교육상담 v12.0 <span id="wcq-count"></span>' +
+      '<div style="font-weight:700;margin-bottom:0">🐵 칼퇴몽키 · 교육상담 v12.8 <span id="wcq-count"></span>' +
       '<span id="wcq-min" style="float:right;cursor:pointer;padding:0 6px">−</span></div>' +
       '<div style="color:#777;font-size:11px;margin-bottom:4px">클릭은 몽키가, 퇴근은 내가</div>' +
       '<div id="wcq-body">' + MODE_ROW('wcq') +
@@ -1456,9 +1456,62 @@
       }
       const onListPage = () => !onPatientPage() && pcpRows().length > 0;
       // 문진·검사 버튼: 개편 전 클래스로 먼저 찾고, 없으면 글자에 '문진'과 '검사'가 들어간 버튼을 찾음
+      // 목록 줄에서 특정 열(머리칸 글자, 예: '포괄평가'·'점검평가') 아래에 있는 버튼 찾기 (가로 위치로 판단)
+      function colButtons(row, headerName) {
+        const table = row.tr.closest('table');
+        const want = norm(headerName);
+        // 머리칸에 정렬·안내 아이콘 글자가 붙어 있을 수 있어서 '그 글자로 시작하는 짧은 머리칸'을 찾음
+        const ths = Array.from((table || document).querySelectorAll('th')).concat(Array.from(document.querySelectorAll('th')))
+          .filter((th) => { const t = norm(th.textContent); return t.startsWith(want) && t.length <= want.length + 6 && th.getClientRects().length > 0; })
+          .sort((a, b) => norm(a.textContent).length - norm(b.textContent).length);
+        const th = ths[0];
+        if (!th) return [];
+        const r = th.getBoundingClientRect();
+        return Array.from(row.tr.querySelectorAll('button, [role="button"]')).filter((b) => {
+          const br = b.getBoundingClientRect();
+          const cx = br.left + br.width / 2;
+          return br.width > 0 && cx >= r.left - 2 && cx <= r.right + 2;
+        });
+      }
+      // '임시저장' 버튼: 지정한 열에 있는 것만 (포괄평가 열·점검평가 열 모두 '임시저장'이 뜰 수 있어서)
+      function tempSaveButton(row, headerName) {
+        const byCol = colButtons(row, headerName).find((b) => norm(b.textContent) === '임시저장' && !b.disabled);
+        if (byCol) return byCol;
+        // 머리칸 위치로 못 찾으면 순서로: 점검평가는 줄의 맨 마지막 칸, 포괄평가는 그보다 앞쪽 칸
+        const all = Array.from(row.tr.querySelectorAll('button, [role="button"]')).filter((b) => b.getClientRects().length > 0 || b.offsetParent !== null);
+        const last = all[all.length - 1];
+        if (norm(headerName) === '점검평가') return last && norm(last.textContent) === '임시저장' && !last.disabled ? last : null;
+        return all.slice(0, -1).find((b) => norm(b.textContent) === '임시저장' && !b.disabled) || null;
+      }
       const evalButton = (row) => row.tr.querySelector('button[class*="PcpStatusButtonRenderer_new_evaluation_button"]') ||
         Array.from(row.tr.querySelectorAll('button, [role="button"]')).find((b) => /문진.*검사/.test(norm(b.textContent)) && !b.disabled) ||
-        Array.from(row.tr.querySelectorAll('button, [role="button"]')).find((b) => /문진/.test(norm(b.textContent)) && !b.disabled) || null;
+        Array.from(row.tr.querySelectorAll('button, [role="button"]')).find((b) => /문진/.test(norm(b.textContent)) && !b.disabled) ||
+        tempSaveButton(row, '포괄평가'); // 포괄평가가 임시저장 상태인 환자도 들어가서 이어서 진행
+      // 환자 화면 위쪽 탭 찾기: 글자(공백 무시) 또는 링크 주소 끝으로
+      function patientTab(textRe, hrefRe) {
+        const nav = Array.from(document.querySelectorAll('[class*="layout_nav"] a, nav a, [role="tab"]'));
+        const byHref = hrefRe ? nav.find((a) => hrefRe.test((a.getAttribute('href') || '').split('?')[0])) : null;
+        if (byHref) return byHref.querySelector('[class*="nav_item"]') || byHref;
+        const all = Array.from(document.querySelectorAll('button, a, [role="tab"], li, div, span'))
+          .filter((e) => e.children.length <= 3 && textRe.test(norm(e.textContent)));
+        return all.filter((e) => !all.some((o) => o !== e && e.contains(o)))[0] || null;
+      }
+      // 임시저장 환자: 목록의 [임시저장]은 누르지 않고 환자 이름 클릭 → 환자 화면 → 원하는 탭
+      async function openByName(row, it, textRe, hrefRe, tabName) {
+        const nc = row.nameCell;
+        if (!nc) throw new Error('목록에서 환자 이름 칸을 찾지 못함');
+        const patientOpen = () => { dismissCarePlan(); return !!patientTab(textRe, hrefRe) && headerBirth6() === it.birth6 && (document.body.innerText || '').indexOf(it.name) >= 0; };
+        try { nc.scrollIntoView({ block: 'center' }); } catch (e) {}
+        nc.click();
+        let op = await waitFor(patientOpen, 7000, 300);
+        if (!op) { const inner = nc.querySelector('a, button, span'); if (inner) { inner.click(); op = await waitFor(patientOpen, 7000, 300); } }
+        if (!op) throw new Error('이름을 눌러도 환자 화면으로 이동하지 못함(또는 환자 정보가 다름)' + screenNote());
+        await sleep(600);
+        await clearCarePlan();
+        const tab = patientTab(textRe, hrefRe);
+        if (!tab) throw new Error('"' + tabName + '" 탭을 찾지 못함');
+        tab.click();
+      }
       function rowSummary(row) {
         return row.cells.slice(-9).map((c) => c.textContent.replace(/\s+/g, ' ').trim()).filter(Boolean).join(' | ');
       }
@@ -1676,14 +1729,23 @@
       // 임상검사 표에서 이름 칸에 '*'가 없는 검사에 값이 들어 있으면 그 줄의 휴지통 버튼을 누름
       // 혈압은 항상 필수: 혈압 줄이 '수축기'·'이완기'로 나뉘어 이름 칸에 '혈압'이 없을 수 있어서 이 말들이 있으면 항상 남김
       const KEEP_RE = /혈압|수축기|이완기|mmHg/i;
+      // 점검평가는 1차·2차 표가 나란히 있어 같은 검사 줄이 차수마다 있음 → 작성 중인 차수의 줄만 보도록 차수를 정해 둠
+      let LAB_ROUND = null;
       function labTableRows() {
+        // 표 맨 위가 '1차 실시일자 작성상태' 같은 머리줄이어도 찾도록, 표 안의 머리칸(th) 어디든 '검사항목·임상검사'가 있으면 검사 표로 봄
         const tables = Array.from(document.querySelectorAll('table')).filter((t) => {
           const head = norm((t.querySelector('thead') || t.rows[0] || {}).textContent || '');
-          return /검사항목|임상검사/.test(head) && t.querySelector(DATE_SEL);
+          const anyTh = Array.from(t.querySelectorAll('th')).some((th) => /검사항목|임상검사|임상수치/.test(norm(th.textContent)));
+          return (/검사항목|임상검사/.test(head) || anyTh) && t.querySelector(DATE_SEL);
         });
+        // 표가 겹쳐(안쪽 표·바깥 표) 같은 줄이 두 번 잡히지 않게 줄 단위로 한 번만
+        const seenTr = new Set();
         const out = [];
         for (const t of tables) {
-          for (const tr of Array.from(t.querySelectorAll('tbody tr'))) {
+          for (const tr of Array.from(t.querySelectorAll('tbody tr, tr'))) {
+            if (seenTr.has(tr)) continue;
+            seenTr.add(tr);
+            if (tr.querySelector('table')) continue; // 안에 다른 표를 품은 줄은 건너뜀
             const cells = Array.from(tr.children);
             const fi = cells.findIndex((c) => c.querySelector('input:not([type="hidden"])'));
             if (fi < 1) continue;
@@ -1694,6 +1756,8 @@
             // 검사 줄만: 그 줄에 검사 실시일자 칸이 있어야 함. 같은 표에 들어 있는 약물모니터링·중증사례·생활습관 줄은 제외
             if (!tr.querySelector(DATE_SEL)) continue;
             if (/약물|중증사례|생활습관|합병증|신체활동|식습관|흡연|음주/.test(norm(before))) continue;
+            if (/^\d+차/.test(label) || /작성상태/.test(norm(tr.textContent))) continue; // 차수 머리줄(1차 실시일자·작성상태)은 검사 줄이 아님
+            if (LAB_ROUND && roundLabelOf(labelCell) !== LAB_ROUND) continue; // 다른 차수의 줄은 건너뜀
             out.push({ tr, label, required: before.indexOf('*') >= 0, keep: KEEP_RE.test(before) });
           }
         }
@@ -1726,20 +1790,46 @@
         const miss = requiredMissing(skipRe);
         if (miss.length) throw new Error('저장 실패(필수값 없음): EMR 결과 가져오기 후에도 ' + miss.join(', ') + ' 값이 없어 저장하지 않고 다음 건으로 넘어감');
       }
+      // 검사일자 칸 아래 붉은 안내(예: '계획수립일 6개월 이내 검사만 가능')가 뜬 줄 = 이대로는 저장할 수 없는 줄
+      function rowDateError(tr) {
+        const t = (tr.innerText || tr.textContent || '').replace(/\s+/g, ' ');
+        const m = t.match(/[^\d]{0,12}\d*\s*개월\s*이내[^.]{0,20}|검사만\s*가능|입력할\s*수\s*없[^.]{0,10}/);
+        if (m) return m[0].trim();
+        return rowRedBorder(tr) ? '붉은 테두리' : '';
+      }
+      // 입력칸·날짜칸 테두리가 붉은지 (안내 문구 없이 테두리만 붉게 뜨는 경우)
+      function rowRedBorder(tr) {
+        return Array.from(tr.querySelectorAll('input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]), ' + DATE_SEL)).some((el) => {
+          if (el.getAttribute('aria-invalid') === 'true' || /error|invalid|danger/i.test(typeof el.className === 'string' ? el.className : '')) return true;
+          const c = getComputedStyle(el).borderTopColor || '';
+          const m = c.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+          return !!m && +m[1] > 190 && +m[2] < 110 && +m[3] < 110;
+        });
+      }
+      // 값은 없어도 예전 검사일자만 들어 있는 줄도 '들어 있는 줄'로 봄 (가져오기로 날짜만 채워지는 경우)
+      const rowDateFilled = (tr) => { const b = tr.querySelector(DATE_SEL); return !!b && /\d{2}/.test(b.textContent || ''); };
+      const rowHasAny = (tr) => rowHasValue(tr) || rowDateFilled(tr);
       async function clearOptionalLabs() {
         const removed = [], failed = [];
+        { // 필수(*) 검사나 혈압인데 날짜 때문에 저장이 안 되는 줄이 있으면, 지울 수 없으니 바로 실패로 넘김
+          const bad = labTableRows().filter((r) => (r.required || r.keep) && rowHasValue(r.tr) && rowDateError(r.tr));
+          if (bad.length) {
+            const d = bad.map((r) => { const b = r.tr.querySelector(DATE_SEL); return r.label.replace(/\(.*$/, '').replace(/\*/g, '') + (b ? '(' + b.textContent.trim() + ')' : ''); });
+            throw new Error('저장 실패(필수 검사 날짜 문제): ' + d.join(', ') + ' — ' + rowDateError(bad[0].tr) + ' · 최근 검사 결과가 필요해요');
+          }
+        }
         const all = labTableRows();
         if (!all.length) return '';
         // '*' 표시를 하나도 못 읽으면(화면 구조가 바뀐 경우) 잘못 지울 수 있어서 아무것도 지우지 않음
         if (!all.some((r) => r.required)) return '필수(*) 표시를 읽지 못해 검사값은 지우지 않음';
-        const targets = labTableRows().filter((r) => !r.required && !r.keep && rowHasValue(r.tr)).map((r) => r.label);
+        const targets = labTableRows().filter((r) => !r.required && !r.keep && rowHasAny(r.tr)).map((r) => r.label);
         // 지우기 전에 남겨야 할 줄(필수·혈압) 중 값이 있는 줄을 기억해 두고, 지울 때마다 그 값이 그대로인지 확인
         const guarded = all.filter((r) => (r.required || r.keep) && rowHasValue(r.tr)).map((r) => r.label);
         const emptyKeep = all.filter((r) => r.keep && !rowHasValue(r.tr)).map((r) => r.label.replace(/\(.*$/, ''));
         const lostGuarded = () => guarded.filter((l) => { const x = labTableRows().find((y) => y.label === l); return !x || !rowHasValue(x.tr); });
         for (const label of targets) {
           const r = labTableRows().find((x) => x.label === label); // 지울 때마다 화면이 다시 그려질 수 있어 새로 찾음
-          if (!r || !rowHasValue(r.tr)) continue;
+          if (!r || !rowHasAny(r.tr)) continue;
           const name = label.replace(/\(.*$/, '');
           // 휴지통은 마우스를 올린(선택된) 줄에 붙는 버튼이라, 먼저 그 줄에 마우스를 올린 것처럼 만들고 그 줄의 입력칸을 선택함
           try { r.tr.scrollIntoView({ block: 'center' }); } catch (e) {}
@@ -1762,12 +1852,15 @@
           await sleep(400);
           const cf = findConfirm(['삭제', '지우', '초기화']);
           if (cf) { cf.btn.click(); await sleep(400); }
-          const gone = await waitFor(() => { const x = labTableRows().find((y) => y.label === label); return !x || !rowHasValue(x.tr); }, 2500, 200);
+          const gone = await waitFor(() => { const x = labTableRows().find((y) => y.label === label); return !x || !rowHasAny(x.tr); }, 2500, 200);
           (gone ? removed : failed).push(name);
           const lost = lostGuarded();
           if (lost.length) throw new Error('"' + name + '" 휴지통을 눌렀더니 남겨야 할 ' + lost.map((l) => l.replace(/\(.*$/, '')).join(', ') + ' 값이 지워져서 저장하지 않고 멈춤 — 이 환자는 직접 확인해 주세요');
         }
+        // 정리 후에도 붉은 안내가 남은 줄 확인 (못 지운 줄)
+        const still = labTableRows().filter((r) => rowHasAny(r.tr) && rowDateError(r.tr)).map((r) => r.label.replace(/\(.*$/, ''));
         const notes = [];
+        if (still.length) notes.push('날짜 안내(붉은 테두리)가 남은 검사: ' + still.join(', '));
         if (emptyKeep.length) notes.push('EMR에서 ' + Array.from(new Set(emptyKeep)).join(', ') + ' 값을 불러오지 못함(지운 것 아님)');
         if (removed.length) notes.push('필수 아닌 검사 지움: ' + removed.join(', '));
         if (failed.length) notes.push('못 지운 검사: ' + failed.join(', '));
@@ -1814,16 +1907,23 @@
         const eb = evalButton(row);
         if (!eb) throw new Error('포괄평가 문진·검사 버튼이 없음 (' + rowSummary(row) + ')');
         if (eb.disabled || eb.getAttribute('aria-disabled') === 'true') throw new Error('문진·검사 버튼이 비활성 상태 (' + rowSummary(row) + ')');
-        eb.click();
-
-        pstep('2/6 임상검사값 입력 화면으로 이동 중…');
-        const first = await waitFor(() => findDialogButton('임상검사값입력하기') || (onPatientPage() ? 'page' : null), 8000, 200);
-        if (!first) {
-          const er = findErrorDialog();
-          if (er) { const t = er.text; er.ok.click(); throw new Error('포괄평가 입력 화면으로 갈 수 없음: ' + t); }
-          throw new Error('문진·검사 버튼을 눌러도 반응이 없음 — 아직 입력할 수 없는 상태일 수 있어요 (' + rowSummary(row) + ')' + screenNote());
+        const isTemp = norm(eb.textContent) === '임시저장';
+        if (isTemp) {
+          // 포괄평가가 임시저장 상태: [임시저장]을 누르지 않고, 환자 이름 → [포괄평가 계획수립] 탭
+          pstep('2/6 임시저장 환자: 이름 클릭 → 포괄평가 계획수립 탭…');
+          await openByName(row, it, /^포괄평가/, /\/detail$/, '포괄평가 계획수립');
+          it.note = (it.note ? it.note + ' · ' : '') + '임시저장 이어서 작성';
+        } else {
+          eb.click();
+          pstep('2/6 임상검사값 입력 화면으로 이동 중…');
+          const first = await waitFor(() => findDialogButton('임상검사값입력하기') || (onPatientPage() ? 'page' : null), 8000, 200);
+          if (!first) {
+            const er = findErrorDialog();
+            if (er) { const t = er.text; er.ok.click(); throw new Error('포괄평가 입력 화면으로 갈 수 없음: ' + t); }
+            throw new Error('문진·검사 버튼을 눌러도 반응이 없음 — 아직 입력할 수 없는 상태일 수 있어요 (' + rowSummary(row) + ')' + screenNote());
+          }
+          if (first !== 'page') first.click();
         }
-        if (first !== 'page') first.click();
         const ready = await waitFor(
           () => { dismissCarePlan(); return onPatientPage() && headerBirth6() === it.birth6 && (document.body.innerText || '').includes(it.name); },
           20000, 300
@@ -2236,18 +2336,33 @@
         const row = await findPatientRow(it);
 
         pstep('2/8 [N차 대상] → 점검/평가 작성하기…');
-        const targetBtn = Array.from(row.tr.querySelectorAll('button, [role="button"]')).find((b) => /^\d+차대상$/.test(norm(b.textContent)));
+        let targetBtn = Array.from(row.tr.querySelectorAll('button, [role="button"]')).find((b) => /^\d+차대상$/.test(norm(b.textContent)));
+        const tempBtn = targetBtn ? null : tempSaveButton(row, '점검평가'); // 점검평가가 임시저장 상태면 그 버튼으로 들어감
+        if (!targetBtn && tempBtn) targetBtn = tempBtn;
         if (!targetBtn) throw new Error('목록에서 "N차 대상" 버튼을 찾지 못함 (점검평가 칸: ' + (Array.from(row.tr.querySelectorAll('button')).map((b) => norm(b.textContent)).filter(Boolean).slice(-3).join(' | ') || '없음') + ')');
-        const targetLabel = norm(targetBtn.textContent).replace('대상', ''); // 예: '2차'
-        try { targetBtn.scrollIntoView({ block: 'center' }); } catch (e) {}
-        targetBtn.click();
-        const writeBtn = await waitFor(() => textClickable(/^점검\/평가작성하기$/)[0], 6000, 250);
-        if (!writeBtn) throw new Error('"' + targetLabel + ' 대상"을 눌렀지만 [점검/평가 작성하기] 버튼이 나오지 않음' + screenNote());
-        writeBtn.click();
+        let targetLabel = tempBtn ? '' : norm(targetBtn.textContent).replace('대상', ''); // 예: '2차' (임시저장이면 화면에서 차수를 고름)
+        if (tempBtn) {
+          // 점검평가가 임시저장 상태: [임시저장]을 누르지 않고, 환자 이름을 눌러 환자 화면 → [점검/평가] 탭으로 들어감
+          pstep('2/8 임시저장 환자: 이름 클릭 → 점검/평가 탭…');
+          await openByName(row, it, /^점검\/평가$/, /\/monitoringAssessment$/, '점검/평가');
+        } else {
+          try { targetBtn.scrollIntoView({ block: 'center' }); } catch (e) {}
+          targetBtn.click();
+          // [점검/평가 작성하기] 창이 뜨거나, 바로 점검평가 화면이 열릴 수 있음
+          const first = await waitFor(() => textClickable(/^점검\/평가작성하기$/)[0] || (assessRounds().length > 0 ? 'page' : null), 8000, 250);
+          if (!first) throw new Error('"' + targetLabel + ' 대상"을 눌렀지만 [점검/평가 작성하기] 버튼이나 점검평가 화면이 나오지 않음' + screenNote());
+          if (first !== 'page') first.click();
+        }
         const opened = await waitFor(() => { dismissCarePlan(); return assessRounds().length > 0 && headerBirth6() === it.birth6; }, 12000, 300);
         if (!opened) throw new Error('[점검/평가 작성하기]를 눌렀지만 점검평가 화면이 열리지 않음(또는 환자 정보가 다름)' + screenNote());
         await sleep(1800); // 작성상태가 늦게 채워질 수 있어서 기다림
         await clearCarePlan();
+        if (!targetLabel) { // 임시저장으로 들어온 경우: 작성완료가 아닌 첫 차수 (임시저장 차수)
+          const tmp = assessRounds().find((r) => /임시/.test(r.status)) || assessRounds().find((r) => !/완료/.test(r.status));
+          if (!tmp) throw new Error('임시저장으로 들어왔지만 이어서 작성할 차수가 없음 (' + assessRounds().map((r) => r.label + ':' + (r.status || '빈칸')).join(', ') + ')');
+          targetLabel = tmp.label;
+          it.note = (it.note ? it.note + ' · ' : '') + '임시저장 ' + targetLabel + ' 이어서 작성';
+        }
 
         pstep('3/8 ' + targetLabel + ' 선택·실시일자 입력 중…');
         let round = assessRounds().find((r) => r.label === targetLabel);
@@ -2311,8 +2426,12 @@
         if (r1.kind === 'fail') throw new Error(withLabel('EMR 결과 반영 실패', r1.text));
         if (r1.kind === 'unknown') it.note = (it.note ? it.note + ' · ' : '') + 'EMR 반영 뒤 팝업: ' + r1.text;
         await sleep(800);
-        failIfRequiredMissing();
-        const clrNoteA = await clearOptionalLabs();
+        LAB_ROUND = targetLabel; // 이 차수의 검사 줄만 확인·정리
+        let clrNoteA = '';
+        try {
+          failIfRequiredMissing();
+          clrNoteA = await clearOptionalLabs();
+        } finally { LAB_ROUND = null; }
         if (clrNoteA) it.note = (it.note ? it.note + ' · ' : '') + clrNoteA;
 
         pstep('6/8 생활습관 빈칸 확인 중…');
@@ -2373,7 +2492,7 @@
         'z-index:2147483000;background:#fff;color:#222;border:1px solid #888;border-radius:8px;' +
         'box-shadow:0 4px 16px rgba(0,0,0,.25);font:12px/1.5 sans-serif;padding:8px;display:none;';
       pp.innerHTML =
-        '<div style="font-weight:700;margin-bottom:0"><span id="wcp-title">🐵 칼퇴몽키 · 포괄평가 v12.0</span> <span id="wcp-count"></span>' +
+        '<div style="font-weight:700;margin-bottom:0"><span id="wcp-title">🐵 칼퇴몽키 · 포괄평가 v12.8</span> <span id="wcp-count"></span>' +
         '<span id="wcp-min" style="float:right;cursor:pointer;padding:0 6px">−</span></div>' +
         '<div style="color:#777;font-size:11px;margin-bottom:4px">클릭은 몽키가, 퇴근은 내가</div>' +
         '<div id="wcp-body">' + MODE_ROW('wcp') +
@@ -2534,7 +2653,7 @@
         pItems = store[task].items;
         pq('#wcp-text').value = store[task].text;
         const isA = t === 'assess';
-        pq('#wcp-title').textContent = '🐵 칼퇴몽키 · ' + (isA ? '점검평가' : '포괄평가') + ' v12.0';
+        pq('#wcp-title').textContent = '🐵 칼퇴몽키 · ' + (isA ? '점검평가' : '포괄평가') + ' v12.8';
         pq('#wcp-text').placeholder = isA
           ? '이름,생년월일,점검평가일자(AX003 처방일) (쉼표·탭·공백 가능)\n홍길동,960824,2026-09-28'
           : '이름,생년월일,계획수립일자 (쉼표·탭·공백 가능)\n홍길동,960824,2026-09-28';
