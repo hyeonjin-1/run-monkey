@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         건생포인트 자동 차감 (요양기관 정보마당)
 // @namespace    wellcheck-tools
-// @version      1.7
+// @version      1.8
 // @description  차감 대기 파일(CSV·엑셀)을 넣으면 포인트차감신청을 자동으로 진행하고, 잔여 포인트를 기준 일시와 함께 기록합니다.
 // @match        https://medicare.nhis.or.kr/*
 // @match        https://*.nhis.or.kr/*
@@ -79,7 +79,7 @@
         }).catch(() => {}); // 확인 실패(인터넷·보안 설정)는 조용히 넘어감
       }, cfg.delay || 3000);
     } catch (e) {}
-  })({ id: 'point', title: '건생포인트 자동 차감', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/point.user.js', fallback: '1.7', bottom: 20 });
+  })({ id: 'point', title: '건생포인트 자동 차감', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/point.user.js', fallback: '1.8', bottom: 20 });
 
   // ---------------- 상태 저장 (페이지가 새로고침돼도 이어서 진행) ----------------
   function load() { try { return JSON.parse(GM_getValue(KEY, 'null')); } catch (e) { return null; } }
@@ -132,6 +132,9 @@
     while (n && !norm(n.textContent)) n = n.nextElementSibling;
     return n ? n.textContent : null;
   }
+
+  // 생년월일을 6자리(YYMMDD)로: 1984-02-13 / 19840213 / 840213 모두 → 840213
+  function birth6(v) { const d = String(v == null ? '' : v).replace(/\D/g, ''); if (d.length === 8) return d.slice(2); if (d && d.length < 6) return d.padStart(6, '0'); return d; }
 
   const toNum = v => { const d = String(v == null ? '' : v).replace(/[^\d-]/g, ''); return d === '' ? null : parseInt(d, 10); };
 
@@ -323,14 +326,16 @@
       return String(v);
     };
     // 머리글 줄 찾기 (위에 제목 줄이 있어도 됨)
-    let hi = raw.findIndex(r => r.some(c => String(c).trim() === '이름') && r.some(c => String(c).trim() === '진료일'));
+    // 웰체크 '건생포인트 차감 관리대장' 엑셀처럼 1행이 제목이고 2행이 머리글이어도 됨
+    let hi = raw.findIndex(r => r.some(c => ['이름', '환자명'].includes(String(c).trim())) && r.some(c => String(c).trim() === '진료일'));
     if (hi < 0) hi = 0;
     const head = raw[hi].map(c => String(c).trim());
-    const di = head.indexOf('진료일'), bi = head.indexOf('생년월일'), ci = head.indexOf('차감한 날');
+    const hIdx = (...ns) => { for (const n of ns) { const i = head.indexOf(n); if (i >= 0) return i; } return -1; };
+    const di = hIdx('진료일'), bi = hIdx('생년월일'), ci = hIdx('차감한 날', '차감 완료일');
     return raw.slice(hi).map((r, k) => r.map((c, j) => {
       if (k === 0) return String(c).trim();
       if (j === di || j === ci) return fmtDate(c);
-      if (j === bi) { const d = String(c).replace(/\D/g, ''); return d && d.length < 6 ? d.padStart(6, '0') : d; }
+      if (j === bi) return birth6(c instanceof Date ? fmtDate(c) : c);
       return c instanceof Date ? fmtDate(c) : String(c);
     })).filter(r => r.some(x => String(x).trim() !== ''));
   }
@@ -338,19 +343,24 @@
   function buildState(text, testOne, rowsIn) {
     const rows = rowsIn || parseCSV(text);
     if (rows.length < 2) throw new Error('파일에 데이터가 없습니다.');
-    const head = rows[0].map(h => h.trim());
-    const col = name => head.indexOf(name);
-    const need = ['진료일', '이름', '생년월일', '차감할 금액', '상태'];
-    const miss = need.filter(n => col(n) < 0);
+    const head = rows[0].map(h => String(h).trim());
+    // 칸 이름: 예전 장부(이름/차감할 금액/상태)와 웰체크 관리대장(환자명/차감 포인트/차감 여부) 둘 다 인정
+    const col = (...ns) => { for (const n of ns) { const i = head.indexOf(n); if (i >= 0) return i; } return -1; };
+    const C = { date: col('진료일'), name: col('이름', '환자명'), birth: col('생년월일'),
+                amount: col('차감할 금액', '차감 포인트'), status: col('상태', '차감 여부'), done: col('차감한 날', '차감 완료일') };
+    const need = { date: '진료일', name: '환자명', birth: '생년월일', amount: '차감 포인트', status: '차감 여부' };
+    const miss = Object.keys(need).filter(k => C[k] < 0).map(k => need[k]);
     if (miss.length) throw new Error('파일에 다음 칸이 없습니다: ' + miss.join(', '));
+    const cell = (r, k) => String(r[C[k]] == null ? '' : r[C[k]]).trim();
     const items = [];
     rows.slice(1).forEach((r, i) => {
-      const amount = toNum(r[col('차감할 금액')]);
-      if ((r[col('상태')] || '').replace(/\s/g, '') === '차감대기' && amount > 0) {
-        items.push({ row: i, date: r[col('진료일')].trim(), name: r[col('이름')].trim(), birth: r[col('생년월일')].trim(), amount });
+      const amount = Math.abs(toNum(cell(r, 'amount')) || 0);
+      const st = cell(r, 'status').replace(/\s/g, '');
+      if ((st === '차감대기' || st === '대기') && amount > 0 && cell(r, 'name')) {
+        items.push({ row: i, date: cell(r, 'date'), name: cell(r, 'name'), birth: birth6(cell(r, 'birth')), amount });
       }
     });
-    return { head, rows: rows.slice(1), items, idx: 0, phase: 'search', phaseAt: Date.now(), running: false,
+    return { head, cols: C, rows: rows.slice(1), items, idx: 0, phase: 'search', phaseAt: Date.now(), running: false,
              results: {}, failStreak: 0, testOne: !!testOne, log: [] };
   }
 
@@ -365,8 +375,9 @@
       const res = s.results[i];
       if (res) {
         if (res.status === '성공') {
-          if (ci('상태') >= 0) row[ci('상태')] = '차감 완료';
-          if (ci('차감한 날') >= 0) row[ci('차감한 날')] = res.day;
+          const C = s.cols || { status: ci('상태'), done: ci('차감한 날') };
+          if (C.status >= 0) row[C.status] = head[C.status] === '차감 여부' ? '차감완료' : '차감 완료';
+          if (C.done >= 0) row[C.done] = res.day;
         }
         out.push(row.concat([res.status, res.msg || '', res.remain == null ? '' : res.remain, res.at ? asOfLabel(res.at) : '']));
       } else out.push(row.concat(['', '', '', '']));
