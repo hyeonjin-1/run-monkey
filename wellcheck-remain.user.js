@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         웰체크 건생포인트 잔여금 메모 입력
 // @namespace    wellcheck-tools
-// @version      1.3
+// @version      1.5
 // @description  정보마당 자동 차감 결과 파일(CSV·엑셀)을 넣으면, 건생포인트 차감 관리장에서 환자를 찾아 메모에 '잔여금0000원'을 입력합니다.
 // @match        https://web.well-check.co.kr/*
 // @updateURL    https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck-remain.user.js
@@ -19,12 +19,15 @@
  *  1) 웰체크 > 건강생활실천지원금 > 건생포인트 차감 관리장 화면을 열면 오른쪽 위에 창이 뜸
  *  2) 정보마당 자동 차감에서 받은 결과 파일(차감결과_날짜.csv)을 넣기
  *  3) [메모 입력 시작]
+ *  ※ '잔여포인트조회_날짜.csv'(정보마당 잔여 포인트 조회 결과)를 넣으면 메모는 바꾸지 않고,
+ *     환자별 잔여금을 기억해 두었다가 관리장·차감 내역 추가 창에 주황색으로 보여줌
  *
  * 환자 찾기: 진료일 + 환자명 + 생년월일이 모두 같은 줄 (여러 줄이면 차감 포인트까지 비교)
  * 차감 여부: 결과 파일의 처리 결과가 '성공'인 건은 '완료 (포털 신청완료)'로 변경 (차감 완료일은 화면 기본값=오늘)
  * 메모: '잔여금12400원' (기존 메모가 있으면 뒤에 붙이고, 이미 잔여금이 적혀 있으면 새 금액으로 바꿈, 최대 20자)
  * 이전 잔여금 보기: 메모가 빈 줄과 차감 내역 추가/수정 창에, 같은 환자(이름+생년월일)의 가장 최근 '잔여금…원' 메모를 주황색 글씨로 보여줌
  *   (화면에만 보이고 저장되지는 않음 · 이 PC에서 한 번이라도 표에 보였던 기록 기준)
+ * 차감 내역 추가 창: 열면 진료일을 달력에서 '오늘'로 자동 선택 (비어 있을 때 한 번만)
  * 환자 정보는 이 PC의 브라우저 안에서만 처리되며 외부로 보내지 않습니다.
  */
 (function () {
@@ -73,7 +76,7 @@
         }).catch(() => {});
       }, cfg.delay || 3000);
     } catch (e) {}
-  })({ id: 'remain', title: '잔여금 메모 입력', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck-remain.user.js', fallback: '1.3', bottom: 150 });
+  })({ id: 'remain', title: '잔여금 메모 입력', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/wellcheck-remain.user.js', fallback: '1.5', bottom: 150 });
 
   // ---------------- 도우미 ----------------
   const norm = t => String(t == null ? '' : t).replace(/\s/g, '');
@@ -161,6 +164,30 @@
                    result: C.result >= 0 ? String(r[C.result] || '') : '', asof: C.asof >= 0 ? String(r[C.asof] || '') : '' });
     });
     return items;
+  }
+
+  // 정보마당 '잔여 포인트 조회' 결과 파일 (진료일 없이 환자명·생년월일·잔여 포인트) → 기억만 함
+  function importLookup(raw) {
+    const hi = raw.findIndex(r => r.some(c => ['환자명', '이름'].includes(String(c).trim())) && r.some(c => String(c).trim() === '잔여 포인트'));
+    if (hi < 0) return null;
+    const head = raw[hi].map(c => String(c).trim());
+    if (head.includes('진료일')) return null;   // 차감 결과 파일
+    const ix = n => head.indexOf(n);
+    const cn = ix('환자명') >= 0 ? ix('환자명') : ix('이름'), cb = ix('생년월일'), cr = ix('잔여 포인트'), cd = ix('조회일');
+    if (cb < 0) throw new Error('생년월일 칸이 없어요.');
+    const todayD = (() => { const d = new Date(); return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`; })();
+    let n = 0, skip = 0;
+    raw.slice(hi + 1).forEach(r => {
+      const remain = toNum(r[cr]);
+      const name = String(r[cn] || '').trim();
+      if (!name) return;
+      if (remain == null) { skip++; return; }
+      const d = cd >= 0 && ymd(r[cd]).length === 8 ? ymd(r[cd]) : todayD;
+      remember(name, birth6(r[cb] instanceof Date ? ymd(r[cb]) : r[cb]), d, remain, true);
+      n++;
+    });
+    saveCache();
+    return { n, skip };
   }
 
   // ---------------- 관리장 표 읽기 ----------------
@@ -313,24 +340,36 @@
   // 메모가 빈 줄·차감 내역 추가/수정 창에 '이전 잔여금'으로 보여줌 (화면 표시만, 저장 안 함)
   const CACHE_KEY = 'wr_remain_cache_v1';
   let cache = null;
-  function loadCache() { if (!cache) { try { cache = JSON.parse(GM_getValue(CACHE_KEY, '{}')) || {}; } catch (e) { cache = {}; } } return cache; }
+  function loadCache() {
+    if (cache) return cache;
+    let raw = {};
+    try { raw = JSON.parse(GM_getValue(CACHE_KEY, '{}')) || {}; } catch (e) {}
+    cache = {};
+    for (const k of Object.keys(raw)) {   // 예전(v1.2~1.3) 8자리 생년월일 키도 6자리로 합침
+      const [n, b] = k.split('|'), nk = pkey(n, b);
+      cache[nk] = (cache[nk] || []).concat(raw[k] || []);
+    }
+    return cache;
+  }
   function saveCache() { try { GM_setValue(CACHE_KEY, JSON.stringify(cache)); } catch (e) {} }
-  const pkey = (name, birthDigits) => norm(name) + '|' + digits(birthDigits);
+  const pkey = (name, birthDigits) => norm(name) + '|' + birth6(birthDigits);
   const remainIn = memo => { const m = /잔여금([\d,]+)원/.exec(memo || ''); return m ? m[1].replace(/,/g, '') : null; };
-  function remember(name, birthDigits, date8, remain) {
+  // date8: 진료일(차감 메모) 또는 조회일(q=true, 정보마당 잔여 포인트 조회)
+  function remember(name, birthDigits, date8, remain, q) {
     if (!name || !birthDigits || !date8 || remain == null) return false;
     const c = loadCache(), k = pkey(name, birthDigits), list = c[k] || (c[k] = []);
-    const old = list.find(x => x.d === date8);
+    const old = list.find(x => x.d === date8 && !!x.q === !!q);
     if (old && old.r === String(remain)) return false;
-    if (old) old.r = String(remain); else list.push({ d: date8, r: String(remain) });
-    list.sort((a, b) => b.d.localeCompare(a.d)); list.length = Math.min(list.length, 10);
+    if (old) old.r = String(remain); else list.push(q ? { d: date8, r: String(remain), q: 1 } : { d: date8, r: String(remain) });
+    list.sort((a, b) => b.d.localeCompare(a.d) || (a.q ? 1 : 0) - (b.q ? 1 : 0)); list.length = Math.min(list.length, 10);
     return true;
   }
-  // 이 진료일이 아닌, 가장 최근 진료일의 잔여금
+  // 이 진료일 줄이 아닌, 가장 최근 기록 (조회 기록 포함)
   function prevRemain(name, birthDigits, exceptDate8) {
     const list = loadCache()[pkey(name, birthDigits)] || [];
-    return list.find(x => x.d !== exceptDate8) || null;
+    return list.find(x => x.q || x.d !== exceptDate8) || null;
   }
+  const hintLabel = (p, full) => `${full ? dotDate(p.d) : dotDate(p.d).slice(5)} ${p.q ? '조회' : '건'}`;
   const dotDate = d8 => `${d8.slice(0, 4)}.${d8.slice(4, 6)}.${d8.slice(6)}`;
 
   function injectStyle() {
@@ -351,7 +390,7 @@
     if (changed) saveCache();
     for (const r of rows) {
       const p = remainIn(r.memo) == null ? prevRemain(r.name, digits(r.birthText), r.date8) : null;
-      const hint = p ? `↳ 이전 잔여금${p.r}원 (${dotDate(p.d).slice(5)} 건)` : null;
+      const hint = p ? `↳ ${p.q ? '' : '이전 '}잔여금${p.r}원 (${hintLabel(p)})` : null;
       if (hint) { if (r.memoTd.getAttribute('data-wr-hint') !== hint) r.memoTd.setAttribute('data-wr-hint', hint); }
       else if (r.memoTd.hasAttribute('data-wr-hint')) r.memoTd.removeAttribute('data-wr-hint');
     }
@@ -368,7 +407,7 @@
       const dm = /(\d{4})[.\-](\d{2})[.\-](\d{2})/.exec(t);                                    // 맨 처음 날짜 = 진료일
       if (pm) {
         const p = prevRemain(pm[1], pm[2] + pm[3] + pm[4], dm ? dm[1] + dm[2] + dm[3] : '');
-        if (p) text = `이전 기록: 잔여금${p.r}원 (${dotDate(p.d)} 건)`;
+        if (p) text = `${p.q ? '최근 조회' : '이전 기록'}: 잔여금${p.r}원 (${hintLabel(p, true)})`;
       }
     }
     if (!text) { if (tag) tag.remove(); return; }
@@ -383,8 +422,36 @@
     tag.style.left = Math.max(0, r.right - tag.offsetWidth) + 'px';
   }
 
+  // ---------------- 차감 내역 추가 창: 진료일 오늘로 ----------------
+  const doneDialogs = new WeakSet();
+  let todayBusy = false;
+  async function autoToday() {
+    if (todayBusy) return;
+    const dlg = Array.from(document.querySelectorAll('[role="dialog"]')).find(d => isVisible(d) && norm(d.textContent).startsWith('차감내역추가'));
+    if (!dlg || doneDialogs.has(dlg)) return;
+    const trig = Array.from(dlg.querySelectorAll('button[class*="date-picker_trigger"]')).find(isVisible);
+    if (!trig) return;
+    doneDialogs.add(dlg);                       // 창 하나당 한 번만 (사용자가 지우거나 바꾸면 그대로 둠)
+    if (/\d{4}/.test(trig.textContent)) return; // 이미 날짜가 있으면 건드리지 않음
+    todayBusy = true;
+    try {
+      const d = new Date(), want = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+      const ko = `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일`;
+      const todayBtn = () => Array.from(document.querySelectorAll('button[class*="day_button"],.rdp-day_button,[role="gridcell"] button')).find(b => {
+        const n = (b.getAttribute('aria-label') || '');
+        return isVisible(b) && (/^오늘/.test(n) || n.includes(ko));
+      });
+      click(trig);
+      const b = await waitFor(todayBtn, 2000);
+      if (!b) { log('진료일 자동 선택: 달력의 오늘 날짜를 찾지 못함'); return; }
+      click(b);
+      const ok = await waitFor(() => digits(trig.textContent) === want, 1500);
+      if (!ok) log('진료일 자동 선택: 오늘 날짜가 들어가지 않음 · 직접 선택해 주세요');
+    } finally { todayBusy = false; }
+  }
+
   // ---------------- 실행 ----------------
-  const S = { items: [], running: false, stop: false, log: [], fileName: '', setDone: true };
+  const S = { items: [], running: false, stop: false, log: [], fileName: '', setDone: true, note: '' };
   function log(msg) { S.log.unshift(`[${nowHM()}] ${msg}`); if (S.log.length > 300) S.log.pop(); render(); }
 
   async function run(lookOnly) {
@@ -428,7 +495,7 @@
     const st = p.querySelector('#wr-status');
     st.innerHTML = S.items.length
       ? `메모 넣을 대상 <b>${S.items.length}</b>건` + (S.running ? '<br>▶ 진행 중…' : '')
-      : '정보마당 자동 차감 <b>결과 파일</b>(CSV·엑셀)을 넣어 주세요.';
+      : S.note ? S.note : '정보마당 자동 차감 <b>결과 파일</b>이나 <b>잔여 포인트 조회 결과</b>를 넣어 주세요.';
     p.querySelector('#wr-run').disabled = S.running || !S.items.length;
     const pick = p.querySelector('#wr-pick');
     pick.textContent = S.fileName ? `📂 ${S.fileName} (다시 선택)` : '📂 결과 파일 선택 (CSV·엑셀)';
@@ -464,9 +531,17 @@
     p.querySelector('#wr-file').addEventListener('change', async e => {
       const f = e.target.files[0]; if (!f) return;
       try {
-        S.items = buildItems(await readRows(f)); S.fileName = f.name;
-        log(`파일 불러옴: ${f.name} · 잔여 포인트 있는 ${S.items.length}건`);
-        S.items.forEach(it => log(`  · ${it.name} ${it.date8} → 잔여금${it.remain}원${it.result ? ` (${it.result})` : ''}`));
+        const raw = await readRows(f);
+        const lk = importLookup(raw);
+        if (lk) {
+          S.items = []; S.fileName = f.name;
+          S.note = `잔여 포인트 조회 결과 <b>${lk.n}</b>명 저장 완료<br>관리장 메모 칸과 차감 내역 추가 창에 주황색으로 보여요` + (lk.skip ? ` · 조회 안 된 ${lk.skip}명 제외` : '');
+          log(`조회 결과 불러옴: ${f.name} · 잔여금 ${lk.n}명 저장${lk.skip ? ` (조회 안 된 ${lk.skip}명 제외)` : ''} · 메모는 바꾸지 않음`);
+        } else {
+          S.items = buildItems(raw); S.fileName = f.name; S.note = '';
+          log(`파일 불러옴: ${f.name} · 잔여 포인트 있는 ${S.items.length}건`);
+          S.items.forEach(it => log(`  · ${it.name} ${it.date8} → 잔여금${it.remain}원${it.result ? ` (${it.result})` : ''}`));
+        }
       } catch (err) { S.items = []; S.fileName = ''; alert('파일을 읽지 못했어요: ' + err.message); }
       e.target.value = '';   // 같은 파일을 다시 골라도 읽히게
       render();
@@ -484,7 +559,7 @@
     const p = document.getElementById('wc-remain-panel');
     if (on && !p) makePanel();
     else if (p) p.style.display = on ? '' : 'none';
-    if (on) { try { injectStyle(); updateTableHints(); updateDialogHint(); } catch (e) {} }
+    if (on) { try { injectStyle(); updateTableHints(); updateDialogHint(); autoToday(); } catch (e) {} }
     else { const t = document.getElementById('wr-dlg-hint'); if (t) t.remove(); }
   }, 800);
 })();
