@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         건생포인트 자동 차감 (요양기관 정보마당)
 // @namespace    wellcheck-tools
-// @version      1.8
+// @version      1.9
 // @description  차감 대기 파일(CSV·엑셀)을 넣으면 포인트차감신청을 자동으로 진행하고, 잔여 포인트를 기준 일시와 함께 기록합니다.
 // @match        https://medicare.nhis.or.kr/*
 // @match        https://*.nhis.or.kr/*
@@ -26,6 +26,9 @@
  *  4) '차감 후 잔액'을 잔여 포인트로 기록 (기준 일시 함께)
  *  - 잔액이 모자라면 차감하지 않고 '포인트 부족'으로 기록 (상태는 차감 대기 유지)
  *  - 3번 연속 실패하면 자동으로 멈춤 (화면 구조가 바뀐 경우 대비)
+ *
+ * 잔여 포인트 조회 모드: 웰체크 '일만사 대상자 목록' 엑셀(환자명·생년월일만 있고 차감 칸이 없는 파일)을 넣으면
+ *   전원을 조회만 하고(차감 안 함) 차감가능 포인트를 '잔여포인트조회_날짜.csv'로 내려받음
  *
  * 화면 요소는 좌표가 아니라 '글자(라벨)'로 찾습니다.
  * 환자 정보는 이 PC의 브라우저 안에서만 처리되며 외부로 전송하지 않습니다.
@@ -79,7 +82,7 @@
         }).catch(() => {}); // 확인 실패(인터넷·보안 설정)는 조용히 넘어감
       }, cfg.delay || 3000);
     } catch (e) {}
-  })({ id: 'point', title: '건생포인트 자동 차감', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/point.user.js', fallback: '1.8', bottom: 20 });
+  })({ id: 'point', title: '건생포인트 자동 차감', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/point.user.js', fallback: '1.9', bottom: 20 });
 
   // ---------------- 상태 저장 (페이지가 새로고침돼도 이어서 진행) ----------------
   function load() { try { return JSON.parse(GM_getValue(KEY, 'null')); } catch (e) { return null; } }
@@ -348,6 +351,19 @@
     const col = (...ns) => { for (const n of ns) { const i = head.indexOf(n); if (i >= 0) return i; } return -1; };
     const C = { date: col('진료일'), name: col('이름', '환자명'), birth: col('생년월일'),
                 amount: col('차감할 금액', '차감 포인트'), status: col('상태', '차감 여부'), done: col('차감한 날', '차감 완료일') };
+    // 차감 칸(차감 포인트·차감 여부)이 없고 환자명·생년월일만 있으면 → 잔여 포인트 조회 모드 (차감 안 함)
+    if (C.name >= 0 && C.birth >= 0 && C.amount < 0 && C.status < 0) {
+      const seen = new Set(), items = [];
+      rows.slice(1).forEach((r, i) => {
+        const name = String(r[C.name] == null ? '' : r[C.name]).trim(), birth = birth6(r[C.birth]);
+        if (!name || !birth || seen.has(name + birth)) return;
+        seen.add(name + birth);
+        items.push({ row: i, date: '', name, birth, amount: 0 });
+      });
+      if (!items.length) throw new Error('조회할 환자가 없습니다.');
+      return { mode: 'lookup', head, cols: C, rows: rows.slice(1), items, idx: 0, phase: 'search', phaseAt: Date.now(), running: false,
+               results: {}, failStreak: 0, testOne: false, log: [] };
+    }
     const need = { date: '진료일', name: '환자명', birth: '생년월일', amount: '차감 포인트', status: '차감 여부' };
     const miss = Object.keys(need).filter(k => C[k] < 0).map(k => need[k]);
     if (miss.length) throw new Error('파일에 다음 칸이 없습니다: ' + miss.join(', '));
@@ -366,6 +382,15 @@
 
   // ---------------- 결과 파일 ----------------
   function buildResultCSV(s) {
+    if (s.mode === 'lookup') {   // 조회 결과는 웰체크에 필요한 칸만 (전화번호 등은 넣지 않음)
+      const out = [['환자명', '생년월일', '처리 결과', '처리 메모', '잔여 포인트', '잔여 포인트 기준', '조회일']];
+      s.items.forEach(it => {
+        const res = s.results[it.row];
+        if (!res) return;
+        out.push([it.name, it.birth, res.status, res.msg || '', res.remain == null ? '' : res.remain, res.at ? asOfLabel(res.at) : '', res.at ? res.at.slice(0, 10) : '']);
+      });
+      return '\uFEFF' + out.map(r => r.map(csvCell).join(',')).join('\r\n');
+    }
     const head = s.head.slice();
     const ci = n => head.indexOf(n);
     const extra = ['처리 결과', '처리 메모', '잔여 포인트', '잔여 포인트 기준'];
@@ -401,8 +426,10 @@
     const at = nowStamp();
     s.results[it.row] = { status, msg, remain: remain == null ? null : remain, at: remain == null ? null : at, day: today() };
     const r = remain == null ? '' : ` · 잔여 ${remain.toLocaleString()}P (${asOfLabel(at)})`;
-    logLine(s, `${it.name}(${it.date}) ${it.amount.toLocaleString()}P → ${status}${msg ? ' · ' + msg : ''}${r}`);
-    s.failStreak = (status === '실패') ? (s.failStreak || 0) + 1 : 0;
+    logLine(s, s.mode === 'lookup' ? `${it.name}(${it.birth}) → ${status}${msg ? ' · ' + msg : ''}` + (remain == null ? '' : ` · 잔여 ${remain.toLocaleString()}P`) : `${it.name}(${it.date}) ${it.amount.toLocaleString()}P → ${status}${msg ? ' · ' + msg : ''}${r}`);
+    // 조회 모드에서 '참여자 없음'(건생 미참여)은 화면 문제가 아니므로 연속 실패로 세지 않음
+    const notJoined = s.mode === 'lookup' && /참여자가 없음|참여정보조회/.test(msg || '');
+    s.failStreak = (status === '실패') ? (notJoined ? (s.failStreak || 0) : (s.failStreak || 0) + 1) : 0;
   }
 
   // 조회만 테스트가 끝나면 실제 진행 상태(몇 번째까지 했는지, 결과)를 원래대로 돌려 놓음
@@ -648,14 +675,22 @@
         let btn = doc.getElementById('btn_deduAply');
         if (!btn || !isVisible(btn)) btn = findButton(doc, '차감신청', { exclude: ex });
         if (!btn || isDisabled(btn)) {   // 조회가 끝나 버튼이 켜질 때까지 대기 (시간 초과 시 실패 처리)
-          if (s.lookOnly && Date.now() - s.searchedAt > 5000) {
+          if ((s.lookOnly || s.mode === 'lookup') && Date.now() - s.searchedAt > 5000) {
             const can0 = valueAfterLabel(doc, '차감가능여부', null);
-            record(s, '조회 확인', '환자 조회됨 · 차감신청 버튼 꺼져 있음' + (can0 ? ` · 차감가능여부: ${can0.trim()}` : ''));
+            const av0 = toNum(valueAfterLabel(doc, '차감가능 포인트', null));
+            record(s, '조회 확인', '차감신청 버튼 꺼져 있음' + (can0 ? ` · 차감가능여부: ${can0.trim()}` : ''), av0);
             nextItem(s); save(s);
           }
           return;
         }
 
+        // 잔여 포인트 조회 모드: 차감가능 포인트만 읽고 다음 사람으로 (차감신청은 절대 누르지 않음)
+        if (s.mode === 'lookup') {
+          const av = toNum(valueAfterLabel(doc, '차감가능 포인트', null));
+          const can1 = valueAfterLabel(doc, '차감가능여부', null);
+          record(s, '조회 확인', can1 && /불가|아니|N\b/.test(can1) ? `차감가능여부: ${can1.trim()}` : '', av);
+          nextItem(s); save(s); return;
+        }
         // 차감가능여부 / 차감가능 포인트
         const can = valueAfterLabel(doc, '차감가능여부', null);
         if (can && /불가|아니|N\b/.test(can)) { record(s, '실패', `차감가능여부: ${can.trim()}`); nextItem(s); save(s); return; }
@@ -668,6 +703,7 @@
           record(s, '포인트 부족', `차감가능 ${avail.toLocaleString()}P < 차감 ${it.amount.toLocaleString()}P`, avail);
           nextItem(s); save(s); return;
         }
+        if (s.mode === 'lookup') { nextItem(s); save(s); return; }   // 안전장치
         s.lastAlert = null; s.phase = 'popup'; s.phaseAt = Date.now(); s.popupFor = null;
         save(s);
         click(btn);
@@ -804,6 +840,16 @@
     if (!s) { st.textContent = '차감 대기 파일(CSV 또는 엑셀)을 넣어 주세요.'; lg.textContent = ''; bRun.disabled = bOne.disabled = bLook.disabled = true; bStop.disabled = true; bDown.disabled = true; return; }
     const done = Object.values(s.results);
     const cnt = k => done.filter(r => r.status === k).length;
+    const L = s.mode === 'lookup';
+    bOne.style.display = bLook.style.display = L ? 'none' : '';
+    bRun.textContent = L ? '잔여 포인트 조회 시작' : '전체 자동 차감';
+    bDown.textContent = L ? '조회 결과 받기' : '결과 파일 받기';
+    if (L) {
+      st.innerHTML = `🔍 <b>잔여 포인트 조회 모드</b> (차감 안 함)<br>대상 <b>${s.items.length}</b>명 · 조회 <b style="color:#1a7f37">${cnt('조회 확인')}</b> · 실패 <b style="color:#c62828">${cnt('실패')}</b>`
+        + (s.running ? `<br>▶ 진행 중: ${Math.min(s.idx + 1, s.items.length)}/${s.items.length} ${s.items[s.idx] ? s.items[s.idx].name : ''}` : '')
+        + (s.stopReason && !s.running ? `<br>${s.stopReason}` : '')
+        + (s.finished ? '<br>✔ 완료 · [조회 결과 받기]를 눌러 주세요' : '');
+    } else
     st.innerHTML = `대상 <b>${s.items.length}</b>건 · 성공 <b style="color:#1a7f37">${cnt('성공')}</b> · 실패 <b style="color:#c62828">${cnt('실패')}</b> · 포인트 부족 <b style="color:#b26a00">${cnt('포인트 부족')}</b>`
       + (s.lookOnly ? '<br>🔍 조회만 테스트 모드 (차감 안 함)' : '')
       + (s.running ? `<br>▶ 진행 중: ${Math.min(s.idx + 1, s.items.length)}/${s.items.length} ${s.items[s.idx] ? s.items[s.idx].name : ''}` : '')
@@ -843,7 +889,7 @@
       try {
         const isXl = /\.xlsx?$/i.test(f.name);
         const s = isXl ? buildState('', false, await readExcelRows(f)) : buildState(await readFileText(f), false);
-        logLine(s, `파일 불러옴: ${f.name} · 차감 대기 ${s.items.length}건`);
+        logLine(s, s.mode === 'lookup' ? `파일 불러옴: ${f.name} · 잔여 포인트 조회 대상 ${s.items.length}명 (차감 안 함)` : `파일 불러옴: ${f.name} · 차감 대기 ${s.items.length}건`);
         save(s);
       } catch (err) { alert('파일을 읽지 못했어요: ' + err.message); }
       renderPanel(doc);
@@ -852,12 +898,13 @@
       const s = load(); if (!s) return;
       const total = s.items.slice(s.idx).reduce((a, b) => a + b.amount, 0);
       const n = testOne ? 1 : s.items.length - s.idx;
-      if (!W.confirm.call(W, `${n}건, 총 ${(testOne ? s.items[s.idx].amount : total).toLocaleString()}P를 실제로 차감 신청합니다.\n진행할까요?`)) return;
+      if (s.mode === 'lookup') { testOne = false; if (!W.confirm.call(W, `${n}명의 잔여 포인트를 조회합니다. (차감은 하지 않아요)\n진행할까요?`)) return; }
+      else if (!W.confirm.call(W, `${n}건, 총 ${(testOne ? s.items[s.idx].amount : total).toLocaleString()}P를 실제로 차감 신청합니다.\n진행할까요?`)) return;
       if (s.lookOnly) endLook(s);
       s.testOne = testOne; s.running = true; s.finished = false; s.stopReason = null; s.failStreak = 0;
       s.phase = 'search'; s.phaseAt = Date.now(); s.popupFor = null;
       if (testOne) { s.testStart = s.idx; }
-      logLine(s, testOne ? '▶ 1명 테스트 시작' : '▶ 전체 자동 차감 시작');
+      logLine(s, s.mode === 'lookup' ? '▶ 잔여 포인트 조회 시작' : testOne ? '▶ 1명 테스트 시작' : '▶ 전체 자동 차감 시작');
       save(s); renderPanel(doc);
     };
     p.querySelector('#wc-one').onclick = () => start(true);
@@ -872,7 +919,7 @@
     };
     p.querySelector('#wc-run').onclick = () => start(false);
     p.querySelector('#wc-stop').onclick = () => { const s = load(); if (!s) return; s.running = false; s.stopReason = '사용자가 중지함'; logLine(s, '■ 중지'); if (s.lookOnly) endLook(s); save(s); renderPanel(doc); };
-    p.querySelector('#wc-down').onclick = () => { const s = load(); if (s) download(`차감결과_${today()}.csv`, buildResultCSV(s)); };
+    p.querySelector('#wc-down').onclick = () => { const s = load(); if (s) download(`${s.mode === 'lookup' ? '잔여포인트조회' : '차감결과'}_${today()}.csv`, buildResultCSV(s)); };
     p.querySelector('#wc-reset').onclick = () => { if (W.confirm.call(W, '불러온 파일과 진행 기록을 지울까요?\n(결과 파일을 먼저 받아 두세요)')) { clearState(); p.querySelector('#wc-file').value = ''; renderPanel(doc); } };
     renderPanel(doc);
   }
