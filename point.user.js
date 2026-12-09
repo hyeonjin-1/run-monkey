@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         건생포인트 자동 차감 (요양기관 정보마당)
 // @namespace    wellcheck-tools
-// @version      1.9
+// @version      2.0
 // @description  차감 대기 파일(CSV·엑셀)을 넣으면 포인트차감신청을 자동으로 진행하고, 잔여 포인트를 기준 일시와 함께 기록합니다.
 // @match        https://medicare.nhis.or.kr/*
 // @match        https://*.nhis.or.kr/*
@@ -28,7 +28,8 @@
  *  - 3번 연속 실패하면 자동으로 멈춤 (화면 구조가 바뀐 경우 대비)
  *
  * 잔여 포인트 조회 모드: 웰체크 '일만사 대상자 목록' 엑셀(환자명·생년월일만 있고 차감 칸이 없는 파일)을 넣으면
- *   전원을 조회만 하고(차감 안 함) 차감가능 포인트를 '잔여포인트조회_날짜.csv'로 내려받음
+ *   [포인트내역조회] 화면으로 이동해서 성명으로 조회 → 결과의 성명·생년월일이 파일과 맞으면 '전환가능 지원금'을 기록
+ *   (차감은 하지 않음) → '잔여포인트조회_날짜.csv'로 내려받음
  *
  * 화면 요소는 좌표가 아니라 '글자(라벨)'로 찾습니다.
  * 환자 정보는 이 PC의 브라우저 안에서만 처리되며 외부로 전송하지 않습니다.
@@ -82,7 +83,7 @@
         }).catch(() => {}); // 확인 실패(인터넷·보안 설정)는 조용히 넘어감
       }, cfg.delay || 3000);
     } catch (e) {}
-  })({ id: 'point', title: '건생포인트 자동 차감', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/point.user.js', fallback: '1.9', bottom: 20 });
+  })({ id: 'point', title: '건생포인트 자동 차감', url: 'https://raw.githubusercontent.com/hyeonjin-1/run-monkey/main/point.user.js', fallback: '2.0', bottom: 20 });
 
   // ---------------- 상태 저장 (페이지가 새로고침돼도 이어서 진행) ----------------
   function load() { try { return JSON.parse(GM_getValue(KEY, 'null')); } catch (e) { return null; } }
@@ -223,8 +224,22 @@
     return null;
   }
 
+  // 포인트내역조회 화면 (잔여 포인트 조회 모드에서 사용)
+  let lkMemo = { doc: null, t: 0, v: false };
+  function isLookupForm(doc) {
+    if (lkMemo.doc === doc && Date.now() - lkMemo.t < 300) return lkMemo.v;   // 화면 글자 읽기는 무거워서 잠깐 기억
+    let v = false;
+    if (doc.body && (doc.getElementById('txt_patFnm') || findLabel(doc, '성명'))) {
+      const t = norm(doc.body.innerText || '');
+      v = t.includes('포인트내포인트내역조회') || t.includes('포인트내역조회(V');
+    }
+    lkMemo = { doc, t: Date.now(), v };
+    return v;
+  }
+
   // 포인트차감신청 메인 화면
   function isMainForm(doc) {
+    if (isLookupForm(doc)) return false;
     const popup = findPopup(doc);
     const ex = [popup, doc.getElementById('wc-point-panel')];
     return !!(findLabel(doc, '환자등록번호', ex) && findButton(doc, '조회', { exclude: ex }));
@@ -428,7 +443,7 @@
     const r = remain == null ? '' : ` · 잔여 ${remain.toLocaleString()}P (${asOfLabel(at)})`;
     logLine(s, s.mode === 'lookup' ? `${it.name}(${it.birth}) → ${status}${msg ? ' · ' + msg : ''}` + (remain == null ? '' : ` · 잔여 ${remain.toLocaleString()}P`) : `${it.name}(${it.date}) ${it.amount.toLocaleString()}P → ${status}${msg ? ' · ' + msg : ''}${r}`);
     // 조회 모드에서 '참여자 없음'(건생 미참여)은 화면 문제가 아니므로 연속 실패로 세지 않음
-    const notJoined = s.mode === 'lookup' && /참여자가 없음|참여정보조회/.test(msg || '');
+    const notJoined = s.mode === 'lookup' && /참여자가 없음|참여정보조회|자료가\s*존재하지|없습니다/.test(msg || '');
     s.failStreak = (status === '실패') ? (notJoined ? (s.failStreak || 0) : (s.failStreak || 0) + 1) : 0;
   }
 
@@ -589,7 +604,7 @@
   async function mainTick(doc) {
     if (busy) return;
     const s = load();
-    if (!s || !s.running) return;
+    if (!s || !s.running || s.mode === 'lookup') return;   // 조회 모드는 포인트내역조회 화면에서 lookupTick이 진행
     const it = s.items[s.idx];
     if (!it) { s.running = false; s.finished = true; save(s); return; }
     const panel = doc.getElementById('wc-point-panel');
@@ -924,20 +939,118 @@
     renderPanel(doc);
   }
 
+  // ---------------- 포인트내역조회 화면: 잔여 포인트 조회 ----------------
+  let lkBusy = false;
+  const LOOKUP_WAIT = 12000;   // 한 사람 조회 결과를 기다리는 최대 시간
+  // 결과 표(성명·생년월일+성별·전환가능 지원금) 읽기 — 검색칸의 '성명'과 헷갈리지 않게 '생년월일+성별'이 있는 표에서 찾음
+  function readLookupResult(doc, ex) {
+    const bl = findLabel(doc, '생년월일+성별', ex);
+    if (!bl) return null;
+    const tbl = bl.closest('table') || bl.parentElement;
+    const name = valueAfterLabel(doc, '성명', tbl);
+    const birth = valueAfterLabel(doc, '생년월일+성별', tbl);
+    const remainTxt = valueAfterLabel(doc, '전환가능 지원금', null);
+    return { name: norm(name), birth6: String(birth || '').replace(/\D/g, '').slice(0, 6), remain: toNum(remainTxt), remainTxt: (remainTxt || '').trim() };
+  }
+  async function lookupTick(doc) {
+    if (lkBusy) return;
+    const s = load();
+    if (!s || !s.running || s.mode !== 'lookup') return;
+    const it = s.items[s.idx];
+    if (!it) { s.running = false; s.finished = true; save(s); return; }
+    const panel = doc.getElementById('wc-point-panel');
+    const ex = [panel];
+    lkBusy = true;
+    try {
+      if (s.phase !== 'search' && s.phase !== 'searched') { s.phase = 'search'; save(s); return; }
+      if (s.phase === 'search') {
+        const nameIn = doc.getElementById('txt_patFnm') || inputAfter(findLabel(doc, '성명', ex), doc, i => !ex.some(x => x && x.contains(i)));
+        const regIn = inputAfter(findLabel(doc, '환자등록번호', ex), doc, i => !ex.some(x => x && x.contains(i)));
+        const btn = doc.getElementById('btn_F5') || findButton(doc, '조회', { exclude: ex });
+        if (!nameIn || !btn) { record(s, '실패', '포인트내역조회 화면에서 성명 칸 또는 [조회] 버튼을 찾지 못함'); nextItem(s); save(s); return; }
+        if (regIn && regIn !== nameIn && !regIn.readOnly && regIn.value) setVal(regIn, '');   // 이전 환자 등록번호 지우고 이름만으로 조회
+        typeText(nameIn, it.name);
+        await sleep(400);
+        if (nameIn.value.trim() !== it.name) { typeText(nameIn, it.name); await sleep(400); }
+        if (nameIn.value.trim() !== it.name) { record(s, '실패', `성명 칸에 이름이 입력되지 않음 (칸 값: "${nameIn.value}")`); nextItem(s); save(s); return; }
+        try { nameIn.blur(); } catch (e) {}
+        s.lastAlert = null; s.phase = 'searched'; s.phaseAt = Date.now(); s.searchedAt = Date.now(); s.picked = null;
+        save(s);
+        await sleep(300);
+        const target = (btn.closest && btn.closest('a,button')) || btn;
+        const win = target.ownerDocument.defaultView;
+        ['mousedown', 'mouseup'].forEach(t => { try { target.dispatchEvent(new win.MouseEvent(t, { bubbles: true, cancelable: true })); } catch (e) {} });
+        click(target);
+        return;
+      }
+      // phase === 'searched'
+      if (s.lastAlert && s.lastAlertAt >= s.searchedAt) { record(s, '실패', '조회: ' + s.lastAlert); nextItem(s); save(s); return; }
+      const waited = Date.now() - s.searchedAt;
+      if (waited < 1000) return;
+      if (!(lastMutationAt >= s.searchedAt || pageLoadedAt > s.searchedAt)) {
+        if (waited > LOOKUP_WAIT) { record(s, '실패', '조회 후 화면이 바뀌지 않음'); nextItem(s); save(s); }
+        return;
+      }
+      // 동명이인 선택 창이 뜬 경우: 생년월일이 맞는 사람 선택
+      if (s.picked !== s.idx) {
+        const rows = rowsWithName(doc, it.name, ex).filter(r => !findLabel(r, '생년월일+성별'));
+        if (rows.length >= 2) {
+          const match = rows.filter(r => hasBirth(r.innerText, it.birth));
+          if (match.length === 1 && pickInRow(match[0]) !== match[0]) {
+            s.picked = s.idx; s.searchedAt = Date.now(); save(s);
+            logLine(s, `${it.name}: 동명이인 ${rows.length}명 중 생년월일 ${it.birth} 선택`); save(s);
+            click(pickInRow(match[0])); return;
+          }
+          if (match.length === 0 && waited > 3000) { record(s, '실패', `동명이인 ${rows.length}명 중 생년월일(${it.birth}) 일치 없음`); nextItem(s); save(s); return; }
+        }
+      }
+      const r = readLookupResult(doc, ex);
+      const nameOk = r && r.name && nameRegex(it.name).test(r.name);
+      const birthOk = r && (!r.birth6 || r.birth6 === it.birth);
+      if (!nameOk || !birthOk || r.remain == null) {   // 이전 환자 결과가 남아 있을 수 있으니 이 사람 결과가 뜰 때까지 대기
+        if (waited > LOOKUP_WAIT) {
+          let why = '조회 결과가 나오지 않음';
+          if (r && r.name && !nameOk) why = `조회 결과가 다른 환자(${r.name})`;
+          else if (r && nameOk && !birthOk) why = `생년월일(${r.birth6})이 파일(${it.birth})과 다름`;
+          else if (r && nameOk && r.remain == null) why = `전환가능 지원금을 읽지 못함("${r.remainTxt}")`;
+          record(s, '실패', why); nextItem(s); save(s);
+        }
+        return;
+      }
+      await sleep(300);
+      const r2 = readLookupResult(doc, ex) || r;
+      record(s, '조회 확인', '', r2.remain != null ? r2.remain : r.remain);
+      nextItem(s); save(s);
+    } finally { lkBusy = false; renderPanel(doc); }
+  }
+
+  // 조회 모드 실행 중인데 다른 화면이면 왼쪽 메뉴의 [포인트내역조회]로 이동 (5초에 한 번만 시도)
+  let lastMenuGo = 0;
+  function goLookupPage(doc) {
+    if (W.top !== W || Date.now() - lastMenuGo < 5000) return;
+    for (const f of doc.querySelectorAll('iframe')) { try { if (f.contentDocument && isLookupForm(f.contentDocument)) return; } catch (e) {} }
+    lastMenuGo = Date.now();
+    if (!goMenu(doc, '포인트내역조회')) {
+      const s = load(); if (s && s.running) { s.running = false; s.stopReason = "왼쪽 메뉴에서 [포인트내역조회]를 찾지 못했어요. 직접 연 뒤 다시 [잔여 포인트 조회 시작]을 눌러 주세요."; logLine(s, '⛔ ' + s.stopReason); save(s); }
+    }
+  }
+
   // 포털 첫 화면 등: [포인트차감신청 열기] 버튼
   function menuShortcut(doc) {
     if (W.top !== W) return;
     const ex = doc.getElementById('wc-open-menu');
-    let onForm = isMainForm(doc);
-    for (const f of doc.querySelectorAll('iframe')) { try { if (f.contentDocument && isMainForm(f.contentDocument)) onForm = true; } catch (e) {} }
-    if (onForm) { if (ex) ex.remove(); return; }
-    if (ex) return;
+    const st = load(), lookup = !!(st && st.mode === 'lookup');
+    const menu = lookup ? '포인트내역조회' : '포인트차감신청';
+    const isForm = d => isMainForm(d) || isLookupForm(d);
+    let onForm = isForm(doc);
+    for (const f of doc.querySelectorAll('iframe')) { try { if (f.contentDocument && isForm(f.contentDocument)) onForm = true; } catch (e) {} }
+    if (onForm || (ex && ex.dataset.menu !== menu)) { if (ex) ex.remove(); if (onForm) return; }
+    if (doc.getElementById('wc-open-menu')) return;
     const b = doc.createElement('button');
-    b.id = 'wc-open-menu'; b.textContent = '포인트차감신청 열기';
+    b.id = 'wc-open-menu'; b.dataset.menu = menu; b.textContent = menu + ' 열기';
     b.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;padding:10px 14px;border:0;border-radius:8px;background:#e8620c;color:#fff;font:700 13px "Malgun Gothic",sans-serif;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,.25)';
     b.onclick = () => {
-      const link = Array.from(doc.querySelectorAll('a')).find(a => norm(a.textContent) === '포인트차감신청');
-      if (link) link.click(); else alert('메뉴에서 [포인트차감신청] 링크를 찾지 못했어요. 건강생활실천지원금제 메뉴에서 직접 열어 주세요.');
+      if (!goMenu(doc, menu)) alert(`메뉴에서 [${menu}] 링크를 찾지 못했어요. 건강생활실천지원금제 메뉴에서 직접 열어 주세요.`);
     };
     doc.body.appendChild(b);
   }
@@ -965,16 +1078,16 @@
       if (noData || rows.length === 0) record(s2, '실패', '정보마당에 이 이름의 참여자가 없음 (참여정보조회 화면으로 넘어감 · 이름 확인 필요)');
       else record(s2, '실패', `참여정보조회 화면으로 넘어감 (같은 이름 ${rows.length}명) · 직접 확인 필요`);
       nextItem(s2); save(s2);
-      backToDeductMenu(doc);
+      goMenu(doc, s2.mode === 'lookup' ? '포인트내역조회' : '포인트차감신청');
     } finally { joinBusy = false; }
   }
-  // 왼쪽 업무메뉴의 [포인트차감신청] 누르기 (이 화면이 iframe 안이면 바깥 문서에서 찾음)
-  function backToDeductMenu(doc) {
+  // 왼쪽 업무메뉴의 메뉴 누르기 (이 화면이 iframe 안이면 바깥 문서에서 찾음)
+  function goMenu(doc, text) {
     const docs = [doc];
     try { if (W.parent && W.parent.document && W.parent.document !== doc) docs.push(W.parent.document); } catch (e) {}
     try { if (W.top && W.top.document && docs.indexOf(W.top.document) < 0) docs.push(W.top.document); } catch (e) {}
     for (const d of docs) {
-      const link = Array.from(d.querySelectorAll('a,span,li,div')).find(a => isVisible(a) && norm(a.textContent) === '포인트차감신청' && !a.querySelector('a'));
+      const link = Array.from(d.querySelectorAll('a,span,li,div')).find(a => isVisible(a) && norm(a.textContent) === text && !a.querySelector('a'));
       if (link) { click(link.closest('a') || link); return true; }
     }
     return false;
@@ -992,10 +1105,12 @@
       watchMutations(doc);
       handleMessageBoxes(doc);
       try { menuShortcut(doc); } catch (e) {}
-      if (isMainForm(doc)) {
-        const top = (() => { try { return W.top === W || !W.parent.document || !isMainForm(W.parent.document); } catch (e) { return true; } })();
-        if (top) { makePanel(doc); mainTick(doc); renderPanel(doc); }
+      const onMain = isMainForm(doc), onLookup = !onMain && isLookupForm(doc);
+      if (onMain || onLookup) {
+        const top = (() => { try { return W.top === W || !W.parent.document || !(isMainForm(W.parent.document) || isLookupForm(W.parent.document)); } catch (e) { return true; } })();
+        if (top) { makePanel(doc); if (onMain) mainTick(doc); else lookupTick(doc); renderPanel(doc); }
       }
+      if (s && s.running && s.mode === 'lookup' && !onLookup && !isJoinInfoPage(doc)) goLookupPage(doc);
       if (findPopup(doc)) popupTick(doc);
       try { if (isJoinInfoPage(doc)) joinInfoTick(doc); } catch (e) {}
     }, 400);
